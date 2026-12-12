@@ -1,0 +1,845 @@
+\documentclass[11pt,letterpaper]{article}
+
+\usepackage[margin=1in]{geometry}
+\usepackage{amsmath,amssymb,amsthm}
+\usepackage{booktabs}
+\usepackage{tabularx}
+\usepackage{array}
+\usepackage{enumitem}
+\usepackage{xcolor}
+\usepackage{hyperref}
+\usepackage{microtype}
+
+\hypersetup{
+  colorlinks=true,
+  linkcolor=blue!60!black,
+  citecolor=green!45!black,
+  urlcolor=blue!60!black,
+  pdftitle={Provably Complete Differential Testing via Polynomial Identity Testing: A Zero-Dependency Lean 4 Formalization and Extension to Variable-Partitioned Depth-4 Circuits},
+  pdfauthor={Verified Differential Testing Project}
+}
+
+\newtheorem{theorem}{Theorem}[section]
+\newtheorem{lemma}[theorem]{Lemma}
+\newtheorem{proposition}[theorem]{Proposition}
+\newtheorem{corollary}[theorem]{Corollary}
+\theoremstyle{definition}
+\newtheorem{definition}[theorem]{Definition}
+\newtheorem{remark}[theorem]{Remark}
+\newtheorem{example}[theorem]{Example}
+
+\newcommand{\Q}{\mathbb{Q}}
+\newcommand{\N}{\mathbb{N}}
+\newcommand{\Cclass}{\mathcal{C}}
+\newcommand{\poly}{\operatorname{poly}}
+\newcommand{\eval}{\operatorname{eval}}
+\newcommand{\supp}{\operatorname{supp}}
+\newcommand{\sparsity}{\operatorname{sparsity}}
+\newcommand{\bitWidth}{\operatorname{bitWidth}}
+\newcommand{\code}[1]{\texttt{#1}}
+
+\title{\textbf{Provably Complete Differential Testing via Polynomial Identity Testing:\\
+A Zero-Dependency Lean~4 Formalization and Extension to\\
+Variable-Partitioned Depth-4 Circuits}}
+
+\author{Verified Differential Testing Project}
+\date{\today}
+
+\begin{document}
+
+\maketitle
+
+\begin{abstract}
+Differential testing compares two programs by executing them on concrete inputs and reporting any discrepancy as a counterexample. While universally sound for refutation, testing on arbitrary or randomized inputs is fundamentally incomplete: passing finitely many tests never proves semantic equivalence. For loop-free, branch-free arithmetic programs and straight-line programs (SLPs) over exact rationals $\Q^n$, however, semantic equivalence reduces bijectively to Polynomial Identity Testing (PIT).
+
+We present a complete, zero-dependency Lean~4.36.0 formalization (28 files, 13,575 lines of code, 884 machine-checked theorems, zero \code{sorry}s, zero custom axioms, and no Mathlib dependency) that turns deterministic sparse PIT into an end-to-end verified differential testing framework, together with an extension to variable-partitioned depth-4 ($\Sigma\Pi\Sigma\Pi$) arithmetic programs. First, we mechanize the full sparse-PIT pipeline (Tasks~T01--T16): exact AST and DAG/SLP polynomial semantics, equivalence-to-PIT reduction, base-$(d+1)$ Kronecker encoding, elementary prime-divisor and Chebyshev prime bounds ($p \le 8K(\bitWidth(K)+1)$ via central binomial coefficients and Legendre's formula), Klivans--Spielman modular weight substitution, Vandermonde invertibility, the Root Completeness Theorem for universal hitting sets $H_{n,d,s}$ of size at most $4s^3 n\lceil\log_2(d+1)\rceil + 2s$, explicit coordinate and total bit-length bounds, an abstract verification cost decomposition, a Gaussian-elimination universal lower bound $|H| \ge \min(2s, (d+1)^n)$, sound $O(k)$ DAG static analysis, an executable hitting-set generator, unbounded and resource-budgeted verifiers, and independent machine-checkable certificate checkers (\code{checkEq}/\code{checkNeq}).
+
+Second, to overcome the exponential $2^m$ static sparsity blowup of factorized programs such as $\prod_{j=1}^m (x_j + 1)$, we formalize a black-box hitting set for variable-partitioned depth-4 programs $\sum_{i=1}^k \prod_{j=1}^m f_{ij}(x^{(j)})$ with \emph{known, pairwise disjoint} variable blocks over $\Q$ (Tasks~T17--T20). Combining a purely algebraic, calculus-free Lean~4 proof of Descartes' Rule of Signs over $\Q$, simultaneous family prime separation, and inductive row elimination over Hamming balls of radius $k-1$, we obtain a deterministic hitting set of size $\poly(m,b,s,\log(d+1))\cdot(mks)^{O(k)}$ and coordinate bit-length $\poly(m,b,k,s,\log(d+1))$---avoiding the $s^m$ expansion blowup while depending only logarithmically on~$d$.
+
+Third, we validate the framework with a cross-verified exact-rational Python reference implementation (4,469~LOC, 22~unit tests) and four empirical benchmark suites. On high-degree sparse SLPs ($n=4, s=2, d=65{,}536$), the sparse hitting set requires $1{,}636$ points versus $1.84\times 10^{19}$ for a full grid; on factorized programs $\prod_{j=1}^m (x_j+1)$ at $m=20$, the structured hitting set reduces theoretical test cardinality from $4.61\times 10^{20}$ (sparse PIT) to $392{,}161$ points; across all budget sweeps, the budgeted verifier achieves zero false \code{Equivalent} verdicts. Throughout, we maintain strict scientific boundaries: our sparse-PIT core mechanizes known algebraic techniques rather than advancing general PIT, our bit-length theorems do not claim unconditional polynomial bit-time under repeated squaring, and our depth-4 extension applies specifically to known disjoint blocks over ordered characteristic-$0$ fields.
+\end{abstract}
+
+% ============================================================================
+\section{Introduction and Research Boundaries}
+\label{sec:intro}
+
+Differential testing~\cite{McKeeman1998} is one of the most practical techniques in software verification and compiler validation: given two candidate implementations $P$ and $Q$, one executes both on a suite of concrete inputs $x$ and checks whether $\eval(P,x) = \eval(Q,x)$. If a discrepancy is observed, the input $x$ serves as an immediately checkable refutation witness proving $P \not\equiv Q$. Yet differential testing suffers from a classical asymmetry: \emph{random or heuristic testing is sound for refutation only and can never establish semantic equivalence}. Even when $P$ and $Q$ compute polynomials over $\Q^n$ and agree on hundreds of random rational points, the Schwartz--Zippel--DeMillo--Lipton lemma~\cite{DeMilloLipton1978,Zippel1979,Schwartz1980} yields only a probabilistic error bound, never a deductive proof of equivalence.
+
+When programs are restricted to finite, loop-free, branch-free arithmetic circuits or straight-line programs (SLPs) computing over exact rationals $\Q$, semantic equivalence coincides exactly with \emph{Polynomial Identity Testing} (PIT): $P \equiv Q$ if and only if the formal difference polynomial $D_{P,Q} = f_P - f_Q \in \Q[x_1,\dots,x_n]$ is identically zero. A \emph{black-box deterministic hitting set} $H \subseteq \Q^n$ for a program class $\Cclass$ transforms differential testing from a heuristic bug-finder into a \emph{provably complete} decision procedure: testing $P$ and $Q$ on every $x \in H$ is mathematically equivalent to quantifying over the infinite rational space $\Q^n$.
+
+\subsection{Research Hierarchy and Explicit Non-Claims}
+\label{sec:boundaries}
+
+Derandomizing PIT for \emph{general} arithmetic circuits is one of the central open problems in theoretical computer science: by the landmark theorem of Kabanets and Impagliazzo~\cite{KabanetsImpagliazzo2004}, deterministic polynomial-time PIT for general arithmetic circuits implies super-polynomial circuit lower bounds (either $\mathrm{NEXP} \not\subseteq \mathrm{P/poly}$ or the Permanent has no polynomial-size arithmetic circuits). Furthermore, the depth-reduction theorems of Agrawal--Vinay~\cite{AgrawalVinay2008}, Koiran~\cite{Koiran2012}, and Tavenas~\cite{Tavenas2015} show that even general depth-4 ($\Sigma\Pi\Sigma\Pi$) circuits capture the difficulty of general PIT. Comprehensive surveys of arithmetic circuits and PIT are given by Saxena~\cite{Saxena2009} and Shpilka and Yehudayoff~\cite{ShpilkaYehudayoff2010}.
+
+To avoid overstatement, we organize our work around a four-level research hierarchy (Table~\ref{tab:hierarchy}):
+\begin{itemize}[leftmargin=1.5em]
+  \item \textbf{L0 (General Arithmetic Circuit PIT):} Deterministic polynomial-time PIT for unrestricted arithmetic circuits. \emph{Remains open; we claim zero progress on L0.}
+  \item \textbf{L1 (Structured Depth-4 Programs):} Black-box deterministic PIT for restricted structured circuit families. We target \emph{variable-partitioned depth-4 sum-of-products programs} with \emph{known, pairwise disjoint} variable blocks over $\Q$ (Tasks~T17--T20), achieving polynomial hitting-set size for constant top fan-in $k=O(1)$ and logarithmic dependence on individual degree $d$.
+  \item \textbf{L2 (Bounded-Sparse Programs):} Provably complete differential testing for $(d,s)$-bounded-sparse ASTs and SLPs (Root Theorem~P0 and Tasks~T01--T16). Here the underlying mathematical techniques---Klivans--Spielman prime-modular Kronecker compression~\cite{KlivansSpielman2001} and Ben-Or--Tiwari / Vandermonde sparse univariate testing~\cite{BenOrTiwari1988}---are classical; our contribution is their end-to-end, zero-dependency formal mechanization, explicit bit-length and lower-bound analysis, verified DAG static analysis, and machine-checkable certificate infrastructure.
+  \item \textbf{L3 (Foundational Algebra, Semantics, and Verification Primitives):} Reusable, dependency-free Lean~4 libraries for canonical sparse multivariate and univariate polynomials, Chebyshev prime upper bounds, exact rational Gaussian elimination, Vandermonde invertibility, and purely algebraic Descartes' Rule of Signs over $\Q$.
+\end{itemize}
+
+\begin{table}[t]
+\centering
+\caption{Research scope hierarchy and explicit claims vs.\ non-claims.}
+\label{tab:hierarchy}
+\small
+\begin{tabularx}{\textwidth}{@{}l l X X@{}}
+\toprule
+\textbf{Level} & \textbf{Scope} & \textbf{What This Paper Delivers} & \textbf{Explicit Non-Claim / Boundary} \\
+\midrule
+L0 & General PIT & None (context only) & No progress on general PIT~\cite{KabanetsImpagliazzo2004}. \\
+L1 & Depth-4 $\Sigma\Pi\Sigma\Pi$ (P5 / T17--T20) & Mechanized black-box hitting set for \emph{known disjoint} blocks over $\Q$; size $\poly(m,b,s,\log(d+1))\cdot(mks)^{O(k)}$ & Exponential in $k$; does \emph{not} handle unknown partitions, overlapping variables, or finite fields. \\
+L2 & Sparse AST/SLP PIT (P0--P4 / T01--T16) & Zero-dependency Lean~4 completeness, complexity/lower-bound proofs, verified verifiers \& \code{checkEq}/\code{checkNeq} & Mechanizes known sparse PIT~\cite{KlivansSpielman2001,BenOrTiwari1988}; no concrete Turing/RAM step-count theorem; repeated squaring can cause exponential intermediate bit-growth. \\
+L3 & Foundational primitives & Self-contained Lean~4.36.0 algebra, prime bounds, linear nullspace, Descartes' rule & Exact $\Q$ semantics only (not IEEE-754 floats or fixed-width machine integers). \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+We highlight four additional scientific boundaries up front:
+\begin{enumerate}[leftmargin=1.5em]
+  \item \textbf{Exact rational arithmetic vs.\ machine arithmetic:} Our semantic equivalence theorems hold for exact $\Q$ arithmetic without rounding or overflow. Translating them to IEEE-754 floating-point or fixed-width two's-complement integers would require separate semantic soundness proofs.
+  \item \textbf{Bit-length vs.\ step-count and intermediate evaluation cost (T11B):} Lean formally proves cardinality bounds, the elementary Chebyshev prime bound $p \le 8K(\bitWidth(K)+1)$, coordinate bit-length $\le 1 + (2s-1)(p_{\max}-1)$, total hitting-set encoding bit-length, and an abstract additive \code{CostModel} decomposition. We do \emph{not} mechanize a concrete Turing/RAM step-count model for generator runtime, and we explicitly emphasize that exact rational evaluation of an arbitrary SLP can still incur \emph{exponential} intermediate bit-growth under repeated squaring (e.g., computing $x^{2^k}$ in $k$ multiplications).
+  \item \textbf{Lean vs.\ Python certificate checkers for P4 vs.\ P5:} For sparse programs (P4 / T16), both equivalence (\code{checkEq}) and non-equivalence (\code{checkNeq}) independent certificate checkers and their soundness theorems (\code{checkEq\_sound}, \code{checkNeq\_sound}) are mechanized in Lean~4. For variable-partitioned depth-4 programs (P5 / T20), the equivalence theorems (\code{block\_differential\_testing\_complete}, \code{factorized\_differential\_testing\_complete}) are mechanized in Lean~4, whereas the executable structured certificate checker (\code{check\_block\_eq\_certificate}) is implemented and unit-tested in the Python reference artifact.
+  \item \textbf{Random testing is refutation-only:} In all experiments, random differential testing reports \code{NoCounterexampleFound (Incomplete)} when no discrepancy is found and \emph{never} certifies \code{Equivalent}.
+\end{enumerate}
+
+\subsection{Summary of Contributions}
+
+\begin{enumerate}[leftmargin=1.5em]
+  \item \textbf{Zero-Dependency Lean~4.36.0 Formalization of Sparse Differential Testing (Sections~\ref{sec:semantics}--\ref{sec:verifier}):} Starting solely from Lean~4's \code{Init} and \code{Std} libraries (no Mathlib), we construct a 13,575-LOC verified framework covering every task T01--T16 of the verification pipeline: AST and DAG/SLP semantics, PIT reduction, Kronecker encoding, prime separation, Chebyshev prime bounds, Vandermonde invertibility, Root Theorem~P0, encoding bit-length bounds, universal Gaussian-elimination lower bounds, $O(k)$ DAG static analysis, verified computable hitting-set generation, total and budgeted verifiers, and independent certificate checkers.
+  \item \textbf{Structured Depth-4 PIT for Variable-Partitioned Programs (Section~\ref{sec:p5}):} Motivated by the exponential $2^m$ static sparsity blowup of factorized programs such as $\prod_{j=1}^m (x_j+1)$, we formalize a purely algebraic proof of Descartes' Rule of Signs over $\Q$, simultaneous product hitting sets (T17), a $k=2$ factor-proportionality theorem and general inductive Hamming-ball row-elimination theorem (T18), structure-preserving simultaneous block substitution (T19a), a structured hitting set (T19b) with explicit cardinality and logarithmic-in-$d$ coordinate bit-length bounds (T19c), and extended differential testing equivalence theorems (T20). We also provide a precise comparative positioning against the algebraic complexity literature~\cite{RazShpilka2005,KayalSaxena2007,Saxena2008,Koiran2011,KarninShpilka2011,ForbesShpilka2012,AgrawalSahaSaxena2013,ForbesShpilka2013,ForbesSaptharishiShpilka2014,AgrawalGurjarKorwarSaxena2015,ShpilkaVolkovich2015,GurjarKorwarSaxenaThierauf2017,GuoGurjar2020,DuttaDwivediSaxena2021} and existing Lean/Isabelle PIT formalizations~\cite{KimTan2023,BarrettEtAl2026CSLib}.
+  \item \textbf{Cross-Verified Reference Artifact and Empirical Evaluation (Sections~\ref{sec:mechanization}--\ref{sec:experiments}):} We complement the Lean kernel proofs with a 4,469-LOC exact-rational (\code{fractions.Fraction}) Python implementation and four benchmark suites empirically quantifying query counts, coordinate bit-lengths, runtime, certificate size and verification speedup, and budget-sweep safety (zero false \code{Equivalent} results across all configurations).
+\end{enumerate}
+
+% ============================================================================
+\section{Program Model, Polynomial Semantics, and PIT Reduction (P1 / T01--T03)}
+\label{sec:semantics}
+
+\subsection{Program Syntax: ASTs and Shared-Register Straight-Line Programs}
+
+We formalize two syntactic representations of loop-free, branch-free arithmetic programs over $n$ rational inputs in \code{VerifiedDifferentialTesting/Semantics/Syntax.lean}:
+\begin{itemize}[leftmargin=1.5em]
+  \item \textbf{Expression trees (\code{Program n}):} An inductive AST with five constructors: rational constants (\code{const c} for $c \in \Q$), input variables (\code{var i} for $i \in \mathrm{Fin}\,n$), addition (\code{add}), subtraction (\code{sub}), and multiplication (\code{mul}).
+  \item \textbf{Straight-line programs (\code{SLP n k}, \code{RootedSLP n}):} An acyclic DAG of $k$ instructions where instruction $j$ (\code{SLPInstr n j}) can reference only strictly earlier registers $a, b \in \mathrm{Fin}\,j$. A \code{RootedSLP n} pairs a length \code{len}, a body \code{SLP n len}, and a designated output register \code{output : Fin len}.
+\end{itemize}
+Exact operational evaluation (\code{eval} for \code{Program n}, \code{evalSLP} and \code{evalRootedSLP} for DAGs) is defined in \code{Semantics/Evaluation.lean}. Crucially, \code{RootedSLP} supports shared subexpressions and repeated squaring in linear instruction count without syntactic unfolding, while \code{evalRootedSLP\_eq\_eval\_toProgram} proves exact semantic agreement with the unfolded AST \code{S.toProgram}.
+
+\subsection{Canonical Sparse Polynomials and Semantic Agreement (T01)}
+
+Because the formalization is zero-dependency, \code{Algebra/PolyCore.lean} (2,622~LOC) builds canonical sparse polynomial rings from scratch:
+\begin{itemize}[leftmargin=1.5em]
+  \item \code{Monomial n} stores an exponent list of length $n$ with a strict lexicographic total order \code{Monomial.lt} compatible with componentwise addition.
+  \item \code{SparseAssoc} implements strictly sorted, nonzero-coefficient association lists over any ordered additive key type, providing unique canonical normal forms with extensional equality by coefficients (\code{MvPoly.ext}, \code{UniPoly.ext}), ring operations, exact sparsity (\code{sparsity := terms.length}), support (\code{support}), individual-variable degree bounds (\code{degBounded d}), and integral-domain zero-divisor freedom (\code{MvPoly.mul\_eq\_zero}, \code{UniPoly.mul\_eq\_zero}).
+\end{itemize}
+Both \code{Program n} and \code{RootedSLP n} compile to canonical sparse multivariate polynomials via \code{toMvPoly} and \code{toMvPolyRootedSLP} (\code{Semantics/PolynomialSemantics.lean}).
+
+\begin{theorem}[T01: AST and SLP Polynomial Semantics]
+\label{thm:t01}
+For every arithmetic program $P : \code{Program}\;n$, rooted straight-line program $S : \code{RootedSLP}\;n$, and rational input $x : \mathrm{Fin}\;n \to \Q$:
+\[
+  \eval(P, x) = (\code{toMvPoly}\;P).\eval(x) \qquad\text{and}\qquad
+  \code{evalRootedSLP}(S, x) = (\code{toMvPolyRootedSLP}\;S).\eval(x).
+\]
+\emph{Lean identifiers:} \code{eval\_eq\_polynomial\_eval}, \code{toMvPolyRootedSLP\_eq}, \code{evalRootedSLP\_eq\_polynomial\_eval}.
+\end{theorem}
+
+\subsection{Equivalence-to-PIT Reduction and Difference Closure (T02--T03)}
+
+Semantic equivalence is defined pointwise over all rational assignments:
+\[
+  \code{ProgramEquivalent}\;P\;Q :\Longleftrightarrow \forall x \in \Q^n,\; \eval(P,x) = \eval(Q,x),
+\]
+and analogously \code{SLPEquivalent} for \code{RootedSLP n}. Over a finite field, a nonzero formal polynomial (e.g., $x^q - x$ over $\mathbb{F}_q$) can induce the zero function; over the infinite field $\Q$, however, pointwise vanishing implies formal identity. We prove \code{mvPoly\_eq\_zero\_of\_eval\_eq\_zero\_all} in \code{Semantics/Equivalence.lean} by induction on $n$: for $n+1$ variables, fixing any tail vector $y \in \Q^n$ yields a univariate polynomial \code{partialEvalTail f y} in $x_0$ that vanishes on all of $\Q$, hence is identically zero (\code{UniPoly.eq\_zero\_of\_eval\_eq\_zero\_all}); therefore every coefficient slice \code{sliceHead f e} vanishes on all of $\Q^n$ and is identically zero by the induction hypothesis.
+
+\begin{theorem}[T02: Bidirectional PIT Reduction]
+\label{thm:t02}
+For all $P, Q : \code{Program}\;n$ and $S_1, S_2 : \code{RootedSLP}\;n$:
+\begin{align*}
+  \code{ProgramEquivalent}\;P\;Q &\iff \code{toMvPoly}\;P - \code{toMvPoly}\;Q = 0, \\
+  \code{SLPEquivalent}\;S_1\;S_2 &\iff \code{toMvPolyRootedSLP}\;S_1 - \code{toMvPolyRootedSLP}\;S_2 = 0.
+\end{align*}
+\emph{Lean identifiers:} \code{equiv\_iff\_polynomial\_eq}, \code{equiv\_iff\_polynomial\_sub\_eq\_zero}, \code{slp\_equiv\_iff\_polynomial\_sub\_eq\_zero}.
+\end{theorem}
+
+Next, we define the bounded-sparse program class $\Cclass_{n,d,s}$ via the support predicate \code{MvPoly.IsBoundedSparse f d s}, meaning every monomial $m \in \supp(f)$ satisfies $m_i \le d$ for all $i \in \mathrm{Fin}\;n$ and $\sparsity(f) \le s$ (lifted to programs as \code{Algebra.IsBoundedSparse} and \code{Algebra.IsBoundedSparseSLP} in \code{Algebra/Sparsity.lean}). Using support-based degree bounds handles the zero polynomial seamlessly without special degree conventions (\code{IsBoundedSparse\_zero}).
+
+\begin{theorem}[T03: Bounded-Sparsity Closure of Difference Polynomials]
+\label{thm:t03}
+If $P, Q \in \Cclass_{n,d,s}$ (resp.\ $S_1, S_2$ are $(d,s)$-bounded-sparse SLPs), then $D_{P,Q} = \code{toMvPoly}\;P - \code{toMvPoly}\;Q$ (resp.\ $\code{toMvPolyRootedSLP}\;S_1 - \code{toMvPolyRootedSLP}\;S_2$) is $(d, 2s)$-bounded-sparse: every variable exponent in its support is at most $d$ and its sparsity is at most $2s$.
+
+\noindent\emph{Lean identifiers:} \code{diff\_isBoundedSparse}, \code{program\_diff\_isBoundedSparse}, \code{slp\_diff\_isBoundedSparse}.
+\end{theorem}
+
+% ============================================================================
+\section{Deterministic Hitting Set Construction and Completeness (P2 \& P0 / T04--T10)}
+\label{sec:hittingset}
+
+By Theorems~\ref{thm:t01}--\ref{thm:t03}, proving equivalence of $P, Q \in \Cclass_{n,d,s}$ reduces to testing whether a $(d, 2s)$-bounded-sparse polynomial $D \in \Q[x_1,\dots,x_n]$ is identically zero. Following the prime-compressed Kronecker paradigm of Klivans and Spielman~\cite{KlivansSpielman2001} combined with Vandermonde univariate testing~\cite{BenOrTiwari1988}, we construct a universal, black-box hitting set $H_{n,d,s}$ depending solely on $(n,d,s)$.
+
+\subsection{Kronecker Monomial Encoding and Exact Bit-Width (T04)}
+
+In \code{Algebra/Kronecker.lean}, for base $B = d + 1$ and exponent vector $a : \mathrm{Fin}\;n \to \N$, we define
+\[
+  E_{n,d}(a) \;=\; \sum_{i=0}^{n-1} a_i (d+1)^i \qquad (\code{kroneckerEncode}\;n\;d\;a),
+\]
+together with the exact binary width $\bitWidth(d) = \lceil\log_2(d+1)\rceil$ (\code{bitWidth 0 = 0}, \code{bitWidth (d+1) = 1 + bitWidth ((d+1)/2)}), proved tight via $d + 1 \le 2^{\bitWidth(d)}$ (\code{succ\_le\_two\_pow\_bitWidth}) and $2^{\bitWidth(d)-1} < d+1$ for $d \ge 1$ (\code{two\_pow\_bitWidth\_sub\_one\_lt}).
+
+\begin{theorem}[T04: Kronecker Injectivity and Binary Range Bound]
+\label{thm:t04}
+For all $n, d \in \N$ (including $d = 0$ and $n = 0$) and all $a, b : \mathrm{Fin}\;n \to \N$ with $a_i, b_i \le d$:
+\begin{enumerate}[leftmargin=1.5em, itemsep=1pt]
+  \item $E_{n,d}(a) < (d+1)^n \le 2^{n \cdot \bitWidth(d)}$ (\code{kroneckerEncode\_lt}, \code{kroneckerEncode\_lt\_two\_pow});
+  \item $E_{n,d}(a) = E_{n,d}(b) \iff a = b$ (\code{kroneckerEncode\_injective}, \code{kroneckerEncode\_eq\_iff});
+  \item $E_{n,d}(a) \bmod p = \bigl(\sum_{i=0}^{n-1} a_i ((d+1)^i \bmod p)\bigr) \bmod p$ (\code{kroneckerEncode\_mod\_eq}).
+\end{enumerate}
+\end{theorem}
+
+\subsection{Prime Divisor Bound, Chebyshev Bound, and Universal Prime Separation (T05--T06)}
+
+In \code{Algebra/PrimeSeparation.lean} (1,528~LOC), we define \code{IsPrime}, a verified $O(\sqrt{p})$ computable primality checker \code{isPrimeBool} (\code{isPrimeBool\_iff}), Euclid's lemma (\code{IsPrime.dvd\_mul}), Euclid's theorem on infinitely many primes (\code{exists\_infinite\_primes}), and a computable prime-list generator \code{firstPrimes K} returning the first $K$ primes in strictly increasing order (\code{firstPrimes\_length}, \code{firstPrimes\_sorted}, \code{firstPrimes\_all\_prime}, \code{firstPrimes\_complete}).
+
+\begin{theorem}[T05: Distinct Prime Divisor Bound and Elementary Chebyshev Prime Bound]
+\label{thm:t05}
+\leavevmode
+\begin{enumerate}[leftmargin=1.5em, itemsep=1pt]
+  \item If $1 \le M \le 2^k$ and $ps$ is a duplicate-free list of primes all dividing $M$, then $|ps| \le k$ (\code{card\_prime\_divisors\_le}, via $2^{|ps|} \le \prod_{p \in ps} p \mid M$).
+  \item For every $K \in \N$ and every $p \in \code{firstPrimes}\;K$,
+  \[
+    p \;\le\; 8K(\bitWidth(K) + 1) \qquad (\code{firstPrimes\_le\_bound}).
+  \]
+\end{enumerate}
+\end{theorem}
+
+\noindent\textbf{Proof sketch of the Chebyshev bound.} Without invoking analytic number theory or the Prime Number Theorem, we prove in pure elementary arithmetic that central binomial coefficients satisfy $2^m \le \binom{2m}{m}$ (\code{two\_pow\_le\_centralBinom}), formalize $p$-adic valuations (\code{padicVal}) and Legendre's formula $v_p(m!) = \sum_{j \ge 1} \lfloor m/p^j\rfloor$ (\code{padicVal\_factorial}), deduce $p^{v_p(\binom{2m}{m})} \le 2m$ (\code{prime\_pow\_padicVal\_centralBinom\_le}), and bound $\binom{2m}{m} \le (2m)^{\pi(2m)}$ where $\pi(2m)$ is the number of primes $\le 2m$. For $K \ge 1$, setting $m = 4K(\bitWidth(K)+1)$ yields $(2m)^{K-1} < 2^m \le \binom{2m}{m}$, forcing at least $K$ primes below $2m = 8K(\bitWidth(K)+1)$ (the case $K=0$ is vacuous).
+
+Applying Theorem~\ref{thm:t05}(1) to the product $M$ of nonzero pairwise Kronecker distances $|E_{n,d}(a) - E_{n,d}(b)| < 2^{L(n,d)}$ where $L(n,d) = n\cdot \bitWidth(d)$ yields universal prime separation---both for a single support list and simultaneously for an entire family of $m$ lists (which powers Section~\ref{sec:p5}):
+
+\begin{theorem}[T06: Universal Prime Separation and Simultaneous Family Generalization]
+\label{thm:t06}
+Let $L(n,d) = n \cdot \bitWidth(d)$, $\code{primeCount}(n,d,r) = \binom{r}{2}L(n,d) + 1$, and $\code{familyPrimeCount}(m,n,d,r) = m\binom{r}{2}L(n,d) + 1$.
+\begin{enumerate}[leftmargin=1.5em, itemsep=1pt]
+  \item For any list $A$ of at most $r$ exponent vectors in $\{0,\dots,d\}^n$, there exists $p \in \code{firstPrimes}(\code{primeCount}(n,d,r))$ such that $E_{n,d}(a) \bmod p \neq E_{n,d}(b) \bmod p$ for all distinct $a,b \in A$ (\code{exists\_separating\_prime}).
+  \item For any family $\mathcal{A} = (A_1,\dots,A_\ell)$ with $\ell \le m$ lists, each of length $\le r$ in $\{0,\dots,d\}^n$, there exists a \emph{single} prime $p \in \code{firstPrimes}(\code{familyPrimeCount}(m,n,d,r))$ simultaneously separating all distinct pairs within every $A_j \in \mathcal{A}$ (\code{exists\_separating\_prime\_family}).
+\end{enumerate}
+\end{theorem}
+
+\subsection{Modular Weight Substitution and Vandermonde Univariate PIT (T07--T09)}
+
+For prime $p$ and variable $i \in \mathrm{Fin}\;n$, define the modular Kronecker weight $w_i(d,p) = (d+1)^i \bmod p$ (\code{Algebra.weight}), substituted monomial exponent $\code{substExp}(d,p,m) = \sum_{i=0}^{n-1} m_i w_i(d,p)$, curve point $\code{substPoint}(n,d,p,t)_i = t^{w_i(d,p)}$, and substituted univariate polynomial $g_p(t) = \code{substPoly}(d,p,D) \in \Q[t]$ (\code{Algebra/Substitution.lean}).
+
+\begin{theorem}[T07: Non-Zero Preserving Modular Substitution]
+\label{thm:t07}
+For any $D : \code{MvPoly}\;n$, prime $p$, and $t \in \Q$:
+\begin{enumerate}[leftmargin=1.5em, itemsep=1pt]
+  \item $(\code{substPoly}\;d\;p\;D).\eval(t) = D.\eval(\code{substPoint}\;n\;d\;p\;t)$ (\code{eval\_substPoly});
+  \item $(\code{substPoly}\;d\;p\;D).\sparsity \le D.\sparsity$ (\code{substPoly\_sparsity\_le}), and if $D.\code{degBounded}\;d$ and $p \ge 1$, then $(\code{substPoly}\;d\;p\;D).\code{natDegree} \le nd(p-1)$ (\code{substPoly\_natDegree\_le});
+  \item If $D \neq 0$, $D.\code{degBounded}\;d$, and $D.\sparsity \le r$, there exists $p \in \code{firstPrimes}(\code{primeCount}(n,d,r))$ such that $\code{substPoly}\;d\;p\;D \neq 0$ (\code{exists\_prime\_substPoly\_ne\_zero}).
+\end{enumerate}
+\end{theorem}
+
+Next, to test whether a univariate polynomial $g(t) = \sum_{i=1}^r c_i t^{e_i}$ with $r \le m$ distinct exponents is identically zero, we evaluate $g$ at the dyadic geometric progression $T_m = \{2^0, 2^1, \dots, 2^{m-1}\}$ (\code{uniTestPoints m}). If $g(2^j) = 0$ for all $0 \le j < r$, then the coefficient vector $c$ lies in the kernel of the $r \times r$ Vandermonde matrix $V_{j,i} = (2^{e_i})^j$. In \code{Algebra/Vandermonde.lean}, we prove both kernel triviality by elementary induction on $r$ (\code{vandermonde\_eq\_zero\_of\_distinct}) and explicit non-vanishing of the Vandermonde determinant product $\prod_{0 \le i < k < r}(z_k - z_i) \neq 0$ (\code{vandermondeProd\_ne\_zero}, \code{vandermondeProd\_two\_pow\_ne\_zero}). Combining this with canonical \code{UniPoly} structure in \code{HittingSet/Univariate.lean} yields:
+
+\begin{theorem}[T08--T09: Univariate Sparse PIT Completeness]
+\label{thm:t09}
+For every univariate polynomial $g : \code{UniPoly}$ with $g.\sparsity \le m$,
+\[
+  g = 0 \;\iff\; \forall t \in \code{uniTestPoints}\;m,\; g.\eval(t) = 0.
+\]
+\emph{Lean identifiers:} \code{uni\_sparse\_pit\_complete}, \code{uni\_sparse\_pit\_iff}, \code{exists\_uni\_witness}.
+\end{theorem}
+
+\subsection{Universal Hitting Set and Root Theorem P0 (T10)}
+
+In \code{HittingSet/Multivariate.lean}, we define the universal black-box hitting set
+\[
+  H_{n,d,s} \;=\; \code{hittingSet}\;n\;d\;s \;=\; \bigl[\,\code{testPoint}\;n\;d\;p\;j \;\big|\; p \in \code{firstPrimes}(K_{n,d,2s}),\; 0 \le j < 2s\,\bigr],
+\]
+where $K_{n,d,2s} = \code{primeCount}(n,d,2s) = \binom{2s}{2} n\,\bitWidth(d) + 1$ and $(\code{testPoint}\;n\;d\;p\;j)_i = 2^{j \cdot w_i(d,p)}$. Combining Theorems~\ref{thm:t01}--\ref{thm:t09} in \code{HittingSet/Completeness.lean} and exporting in \code{MainTheorem.lean} yields Root Theorem~P0:
+
+\begin{theorem}[P0 / T10: Provably Complete Differential Testing for Sparse Programs and SLPs]
+\label{thm:p0}
+For all $n, d, s \in \N$:
+\begin{enumerate}[leftmargin=1.5em, itemsep=1pt]
+  \item \textbf{Polynomial completeness (\code{hittingSet\_complete}):} For any $(d, 2s)$-bounded-sparse $D : \code{MvPoly}\;n$,
+  \[
+    D = 0 \;\iff\; \forall x \in H_{n,d,s},\; D.\eval(x) = 0.
+  \]
+  \item \textbf{AST program completeness (\code{differential\_testing\_complete}, \code{main\_differential\_testing\_complete}):} For any $P, Q \in \Cclass_{n,d,s}$,
+  \[
+    \code{ProgramEquivalent}\;P\;Q \;\iff\; \forall x \in H_{n,d,s},\; \eval(P,x) = \eval(Q,x).
+  \]
+  \item \textbf{DAG / SLP completeness (\code{slp\_differential\_testing\_complete}, \code{main\_slp\_differential\_testing\_complete}):} For any $(d,s)$-bounded-sparse $S_1, S_2 : \code{RootedSLP}\;n$,
+  \[
+    \code{SLPEquivalent}\;S_1\;S_2 \;\iff\; \forall x \in H_{n,d,s},\; \code{evalRootedSLP}(S_1,x) = \code{evalRootedSLP}(S_2,x).
+  \]
+\end{enumerate}
+\end{theorem}
+
+% ============================================================================
+\section{Complexity Upper Bounds, Bit-Length, and Universal Lower Bound (P3 / T11, T11B, T12)}
+\label{sec:complexity}
+
+\subsection{Hitting-Set Cardinality Bounds (T11)}
+
+In \code{HittingSet/UpperBound.lean}, we prove exact and closed-form cardinality bounds for $H_{n,d,s}$ and its computably deduplicated variant \code{hittingSetDedup n d s}:
+
+\begin{theorem}[T11: Exact and Polynomial Cardinality Bounds]
+\label{thm:t11}
+For all $n, d, s \in \N$:
+\begin{align*}
+  |H_{n,d,s}| &= 2s \left(\binom{2s}{2} n\,\bitWidth(d) + 1\right)
+  \;\le\; 4 s^3 n\,\bitWidth(d) + 2s, \\
+  |H_{n,0,s}| &= 2s, \qquad
+  |\code{hittingSetDedup}\;n\;d\;s| \le |H_{n,d,s}|.
+\end{align*}
+\emph{Lean identifiers:} \code{hittingSet\_length\_eq}, \code{hittingSet\_length\_le\_poly}, \code{hittingSet\_length\_deg\_zero}, \code{hittingSetDedup\_length\_le}.
+\end{theorem}
+
+Compared to the Cartesian interpolation grid $\{0,\dots,d\}^n$ of size $(d+1)^n$, $|H_{n,d,s}| = O(s^3 n \log(d+1) + s)$ replaces exponential dependence on $n$ and polynomial dependence on $d$ with linear dependence on $n$ and logarithmic dependence on $d+1$, at the cost of cubic dependence on sparsity~$s$.
+
+\subsection{Input Encoding Bit-Length and Abstract Verification Cost (T11B)}
+
+In \code{HittingSet/EncodingComplexity.lean}, every coordinate of \code{testPoint n d p j} is identified with the exact positive integer power of two $\code{coordVal}(d,p,j,i) = 2^{j \cdot w_i(d,p)}$ (\code{testPoint\_eq\_natCast}), whose binary bit-length is $\code{natBitLength}(2^e) = e + 1$ (\code{natBitLength\_two\_pow}). Letting $p_{\max} = \code{pMax}\;n\;d\;s$ denote the largest prime in $\code{firstPrimes}(K)$ with $K = \code{primeCount}(n,d,2s)$:
+
+\begin{theorem}[T11B: Coordinate Bit-Length, Total Encoding Bit-Length, and Cost Decomposition]
+\label{thm:t11b}
+For all $n, d, s \in \N$:
+\begin{enumerate}[leftmargin=1.5em, itemsep=1pt]
+  \item \textbf{Maximum prime (\code{pMax\_le\_poly}):} $p_{\max} \le 8 K (\bitWidth(K) + 1)$.
+  \item \textbf{Per-coordinate bit-length (\code{coordBitLength\_le}):} For every $p \in \code{firstPrimes}(K)$, $j < 2s$, and $i \in \mathrm{Fin}\;n$,
+  \[
+    \code{natBitLength}(\code{coordVal}\;d\;p\;j\;i) \;\le\; 1 + (2s - 1)(p_{\max} - 1) \;=\; \widetilde{O}(s^3 n \log(d+1) + s).
+  \]
+  \item \textbf{Total encoding bit-length (\code{totalEncodingBits\_le}, \code{totalEncodingBits\_le\_closed\_form}, \code{totalEncodingBits\_le\_poly}):}
+  \[
+    \code{totalEncodingBits}(n,d,s) \;\le\; |H_{n,d,s}| \cdot n \cdot \bigl(1 + (2s-1)(p_{\max}-1)\bigr) \;=\; \poly(n, s, \bitWidth(d)).
+  \]
+  \item \textbf{Abstract cost decomposition (\code{CostModel}, \code{hittingSet\_totalVerifyCost\_le}):} Given analysis cost $t_{\mathrm{Analysis}}$, generation cost $t_{\mathrm{Gen}}$, and per-point evaluation/comparison bounds $B_P, B_Q, B_C$ on $H_{n,d,s}$,
+  \[
+    \code{totalVerifyCost}\;M\;H_{n,d,s} \;\le\; t_{\mathrm{Analysis}} + t_{\mathrm{Gen}} + (4s^3 n\,\bitWidth(d) + 2s)(B_P + B_Q + B_C).
+  \]
+\end{enumerate}
+\end{theorem}
+
+\begin{remark}[Complexity Boundary of T11B]
+\label{rem:t11b-boundary}
+We emphasize two strict boundaries for Theorem~\ref{thm:t11b}:
+\begin{itemize}[leftmargin=1.5em, itemsep=1pt]
+  \item \textbf{What is vs.\ is not mechanized:} Lean formally verifies the cardinality, elementary Chebyshev prime bound, per-coordinate and total binary encoding bit-length bounds, and the abstract \code{CostModel} summation inequality. A concrete Turing-machine or RAM step-count theorem for the prime-generation and point-generation algorithms is \emph{not} mechanized in Lean~4 (standard sieving runs in $\poly(K)$ time on a RAM).
+  \item \textbf{Intermediate bit-growth during exact evaluation:} Even though every input coordinate of $H_{n,d,s}$ has bit-length $\poly(n,s,\log(d+1))$, evaluating an arithmetic SLP of size $k$ in exact rational arithmetic can produce intermediate values of bit-length $\Omega(2^k)$ under repeated squaring (e.g., $x^{2^k}$ computed in $k$ multiplications). Hence $B_P$ and $B_Q$ are kept explicit in \code{CostModel} rather than claiming unconditional polynomial exact-evaluation bit-time for arbitrary compact DAGs.
+\end{itemize}
+\end{remark}
+
+\subsection{Universal Non-Adaptive Lower Bound (T12)}
+
+To assess the tightness of $|H_{n,d,s}|$, we prove an information-theoretic lower bound for \emph{any} fixed, non-adaptive black-box hitting set complete for $\Cclass_{n,d,s}$. In \code{Algebra/LinearNullspace.lean}, we mechanize exact rational Gaussian elimination by induction on the number of rows: every $m \times q$ rational matrix with $m < q$ admits a nonzero kernel vector (\code{exists\_nonzero\_kernel\_vec}, \code{exists\_nonzero\_kernel\_vec\_list}). In \code{HittingSet/LowerBound.lean}, we enumerate all $(d+1)^n$ distinct monomials of individual degree $\le d$ (\code{allBoundedMonomials}), select the first $q = \min(2s, (d+1)^n)$, construct a nonzero kernel polynomial $D$ vanishing on $H$ whenever $|H| < q$ (\code{exists\_vanishing\_nonzero\_poly}), split $D$'s terms into two halves of size at most $s$ so $D = f_1 - f_2$, and synthesize explicit AST programs $P = \code{programOfMvPoly}\;f_1$ and $Q = \code{programOfMvPoly}\;f_2$ (\code{exists\_indistinguishable\_pair\_of\_lt}).
+
+\begin{theorem}[T12: Universal Lower Bound for Fixed Non-Adaptive Hitting Sets]
+\label{thm:t12}
+Let $H : \code{List}\;(\mathrm{Fin}\;n \to \Q)$ be any fixed finite test set such that for all $P, Q \in \Cclass_{n,d,s}$, agreement of $P$ and $Q$ on $H$ implies $\code{ProgramEquivalent}\;P\;Q$. Then
+\[
+  \min\!\bigl(2s,\; (d+1)^n\bigr) \;\le\; |H|.
+\]
+\emph{Lean identifiers:} \code{hitting\_set\_lower\_bound}, \code{main\_hittingSet\_bounds}.
+\end{theorem}
+
+\begin{remark}[Cardinality vs.\ Coordinate Bit-Length Trade-off]
+Theorem~\ref{thm:t12} applies specifically to fixed, non-adaptive black-box test sets universal for $\Cclass_{n,d,s}$ (not to white-box algorithms inspecting program syntax). Moreover, when $(d+1)^n \ge 2s$, the gap between $2s$ and $O(s^3 n \log(d+1))$ is \emph{not} a cardinality-only open problem: evaluating an \emph{uncompressed} Kronecker substitution $(2^{j}, 2^{j(d+1)}, \dots, 2^{j(d+1)^{n-1}})$ for $0 \le j < 2s$ achieves exact cardinality $2s$, but its coordinate bit-length grows exponentially as $\Omega((d+1)^{n-1})$. Klivans--Spielman prime compression trades a factor of $O(s^2 n\log(d+1))$ in cardinality to collapse coordinate bit-length from exponential to polynomial in $(n,s,\log(d+1))$.
+\end{remark}
+
+% ============================================================================
+\section{End-to-End Verified Tool and Machine-Checkable Certificates (P4 / T13--T16)}
+\label{sec:verifier}
+
+\subsection{Sound AST and $O(k)$ DAG Static Analysis (T13)}
+
+To eliminate manual parameter annotations, \code{Verification/StaticAnalysis.lean} implements compositional abstract interpretation computing sound upper bounds $(d, s)$:
+\[
+  \code{const}\;c \mapsto (0,1),\quad
+  \code{var}\;i \mapsto (1,1),\quad
+  a \pm b \mapsto (\max(d_1,d_2),\, s_1+s_2),\quad
+  a \times b \mapsto (d_1+d_2,\, s_1 s_2).
+\]
+We provide both AST recursion (\code{inferBounds}) and a bottom-up $O(k)$ array pass over \code{SLP n k} without unfolding shared subexpressions (\code{inferBoundsSLP}, \code{inferBoundsRootedSLP}), together with joint bounds \code{combinedBounds} and \code{combinedBoundsSLP}.
+
+\begin{theorem}[T13: Static Analysis Soundness]
+\label{thm:t13}
+For every $P : \code{Program}\;n$ and $S : \code{RootedSLP}\;n$:
+\begin{enumerate}[leftmargin=1.5em, itemsep=1pt]
+  \item $1 \le (\code{inferBounds}\;P).2$ and $\code{IsBoundedSparse}\;P\;(\code{inferBounds}\;P).1\;(\code{inferBounds}\;P).2$ (\code{inferBounds\_sparsity\_pos}, \code{inferBounds\_sound});
+  \item For every register $i$ of $S.\code{body}$, $(\code{toMvPolySLP}\;S.\code{body}\;i)$ is bounded by $\code{inferBoundsSLP}\;S.\code{body}\;i$, and $\code{IsBoundedSparseSLP}\;S\;(\code{inferBoundsRootedSLP}\;S).1\;(\code{inferBoundsRootedSLP}\;S).2$ (\code{inferBoundsSLP\_sound}, \code{inferBoundsRootedSLP\_sound});
+  \item Both $P$ and $Q$ are bounded by $\code{combinedBounds}\;P\;Q$ (\code{combinedBounds\_sound}), and analogously for \code{combinedBoundsSLP\_sound}.
+\end{enumerate}
+\end{theorem}
+
+\subsection{Fast Generator and Unbounded / Budgeted Verifiers (T14--T15)}
+
+In \code{Verification/DifferentialTesting.lean}, \code{generateHittingSet n d s} computes modular Kronecker weights iteratively via $w_{i+1} = (w_i(d+1)) \bmod p$ (\code{computeWeights}) in $O(n)$ modular multiplications per prime and constructs each coordinate directly via integer powers of two $((2^{j\cdot w_i} : \N) : \Q)$ rather than repeated rational exponentiation. Theorem \code{generateHittingSet\_eq} proves exact list equality $\code{generateHittingSet}\;n\;d\;s = \code{hittingSet}\;n\;d\;s$ (and \code{generateHittingSetDedup\_eq} for the deduplicated variant).
+
+Verification outcomes belong to the three-valued inductive type \code{VerifyResult n} with constructors \code{equivalent}, \code{notEquivalent x valP valQ}, and \code{unknown reason}. We provide:
+\begin{itemize}[leftmargin=1.5em]
+  \item \textbf{Unbounded verifiers} \code{verifyEquivalence} (AST) and \code{verifyEquivalenceSLP} (DAG, never unfolding shared registers), structurally recursive over the generated hitting set and therefore kernel-guaranteed to terminate;
+  \item \textbf{Budgeted verifier} \code{verifyEquivalenceBudgeted budget P Q}, parameterized by \code{ResourceBudget} (\code{maxQueries}, \code{maxPrimes}, \code{maxCoordBits}), which checks the prime count \emph{before} enumerating primes, checks the worst-case coordinate bit-length $1 + (2s-1)(p_{\max}-1)$, and enforces the query cap---returning \code{.unknown} whenever any limit is exceeded.
+\end{itemize}
+
+\begin{theorem}[T14--T15: Total Correctness and Budgeted Safety]
+\label{thm:t15}
+In \code{Verification/DifferentialTesting.lean} and \code{Verification/Correctness.lean}:
+\begin{enumerate}[leftmargin=1.5em, itemsep=1pt]
+  \item \textbf{Unbounded AST total correctness (\code{verifyEquivalence\_total}, \code{verifyEquivalence\_complete}):} For all $P, Q : \code{Program}\;n$, \code{verifyEquivalence P Q} never returns \code{.unknown}, returns \code{.equivalent} iff $\code{ProgramEquivalent}\;P\;Q$, and whenever it returns \code{.notEquivalent x a b}, satisfies $a = \eval(P,x)$, $b = \eval(Q,x)$, $a \neq b$, and $\neg \code{ProgramEquivalent}\;P\;Q$.
+  \item \textbf{Unbounded SLP total correctness (\code{verifyEquivalenceSLP\_total}, \code{verifyEquivalenceSLP\_complete}):} Exact DAG counterpart for \code{RootedSLP n}.
+  \item \textbf{Budgeted soundness (\code{verifyEquivalenceBudgeted\_equivalent\_sound}, \code{verifyEquivalenceBudgeted\_notEquivalent\_sound}):} For any \code{budget : ResourceBudget}, if \code{verifyEquivalenceBudgeted budget P Q} returns \code{.equivalent} then $\code{ProgramEquivalent}\;P\;Q$; if it returns \code{.notEquivalent x a b} then $x$ is a genuine counterexample. Moreover, if $\code{budget.maxQueries} = 0$, it always returns \code{.unknown} (\code{verifyEquivalenceBudgeted\_zero\_queries\_unknown} in \code{Verification/DifferentialTesting.lean}).
+\end{enumerate}
+\end{theorem}
+
+\subsection{Machine-Checkable Certificates, TCB Analysis, and Kernel-Verified Examples (T16)}
+
+To decouple proof \emph{generation} from proof \emph{checking}, \code{Verification/Certificate.lean} defines self-contained certificates \code{EqCertificate n} (storing \code{degBound}, \code{sparsityBound}, \code{primes}, and \code{records : List (EvalRecord n)}) and \code{NeqCertificate n} (storing \code{witness}, \code{valP}, \code{valQ}), along with producers (\code{produceEqCertificate}, \code{produceNeqCertificate}) and independent Boolean checkers (\code{checkEq}, \code{checkNeq}).
+
+\begin{theorem}[T16: Certificate Checker Soundness and Producer Completeness]
+\label{thm:t16}
+For all $P, Q : \code{Program}\;n$:
+\begin{enumerate}[leftmargin=1.5em, itemsep=1pt]
+  \item $\code{checkEq}\;P\;Q\;\pi = \code{true} \implies \code{ProgramEquivalent}\;P\;Q$ (\code{checkEq\_sound});
+  \item $\code{checkNeq}\;P\;Q\;\pi = \code{true} \implies \neg\code{ProgramEquivalent}\;P\;Q$ (\code{checkNeq\_sound});
+  \item Every certificate produced by \code{produceEqCertificate} (resp.\ \code{produceNeqCertificate}) passes \code{checkEq} (resp.\ \code{checkNeq}), and a valid certificate is produced whenever $P \equiv Q$ (resp.\ $P \not\equiv Q$) (\code{produceEqCertificate\_valid}, \code{produceNeqCertificate\_valid}, \code{produceEqCertificate\_of\_equiv}, \code{produceNeqCertificate\_of\_not\_equiv}).
+\end{enumerate}
+\end{theorem}
+
+\paragraph{Trusted Computing Base (TCB).} To trust a certified verdict from \code{checkEq} or \code{checkNeq}, one need trust \emph{only}: (1)~the Lean~4 kernel checking \code{checkEq\_sound} and \code{checkNeq\_sound}; (2)~the semantic definitions \code{Program}, \code{eval}, \code{ProgramEquivalent}; and (3)~the checker definitions \code{checkEq} and \code{checkNeq} (the latter calls only \code{eval} and rational equality). All certificate producers, fast iterative generators (\code{generateHittingSet}), deduplicators, external evaluators, and parallel/GPU harnesses lie \emph{outside} the TCB. Any tampered certificate---underestimated degree/sparsity bounds, altered prime lists, omitted hitting-set points, or fabricated evaluation outputs---is rejected.
+
+\paragraph{Kernel-verified examples E01--E08 and regressions.} In \code{tests/Tests/Examples.lean} (472~LOC) and \code{tests/Tests/Regression.lean} (340~LOC), we prove 86 theorems inside Lean~4 covering all eight roadmap benchmarks E01--E08: $(x+y)^2 = x^2+2xy+y^2$ (E01), $(x+y)^2 \neq x^2+xy+y^2$ (E02), $x-x = 0$ (E03), constant $d=0$ (E04), $x_0 - x_1$ passing on $(1,1)$ yet inequivalent (E05), exact exponential static sparsity blowup $(\code{inferBounds}\;(\code{prodPlusOne}\;k)).2 = 2^k$ (\code{e06\_exponential\_sparsity\_blowup}, E06), seven distinct tampered-certificate rejection proofs (E07a--E07g), and budget exhaustion returning \code{.unknown} (E08), plus regressions for $n=0$, $n=1$, $d=0$, repeated-squaring SLPs ($x^{2^k}$ in $k+1$ instructions with inferred bounds $(2^k, 1)$), shared DAG SLPs, and concrete lower-bound instantiation (\code{reg\_lower\_bound\_n2\_d1\_s2}).
+
+% ============================================================================
+\section{Structured Depth-4 PIT for Variable-Partitioned Programs (P5 / T17--T20)}
+\label{sec:p5}
+
+\subsection{Motivation: Exponential Sparsity Blowup of Factorized Programs}
+
+As formalized in \code{e06\_exponential\_sparsity\_blowup}, the linear-size factorized program
+\[
+  F_m(x_1,\dots,x_m) \;=\; \prod_{j=1}^m (x_j + 1)
+\]
+has $O(m)$ arithmetic operations, yet its expanded polynomial has $2^m$ monomials. Consequently, any purely sparse non-adaptive hitting set suffers an $\Omega(2^m)$ lower bound on $F_m$ (Theorem~\ref{thm:t12}), and Theorem~\ref{thm:p0} specifically incurs $\Theta(m \cdot 2^{3m})$ points (or $\Theta(m \log(m+1) \cdot 2^{3m})$ under static degree $d = m$). More generally, we study \emph{variable-partitioned depth-4 ($\Sigma\Pi\Sigma\Pi$) sum-of-products programs} over $m$ \emph{known, pairwise disjoint} blocks of $b$ variables (total $n = mb$ variables), formalized in \code{OpenProblems/StructuredHittingSet.lean} as \code{BlockSumOfProducts m b k}:
+\begin{equation}
+  \label{eq:blocksop}
+  F(x^{(0)}, \dots, x^{(m-1)}) \;=\; \sum_{i=0}^{k-1} \prod_{j=0}^{m-1} f_{i,j}(x^{(j)}),
+\end{equation}
+where each factor $f_{i,j} : \code{Program}\;b$ acts solely on block $x^{(j)} \in \Q^b$ and is $(d, s)$-bounded-sparse. Even though each product $\prod_{j=0}^{m-1} f_{i,j}$ can expand to $s^m$ monomials, the block structure enables a deterministic black-box hitting set whose size is \emph{polynomial in $(m, b, s, \log(d+1))$} for every constant top fan-in $k = O(1)$ and whose coordinate bit-length is \emph{polynomial in $(m, b, k, s, \log(d+1))$} (logarithmic in $d$). Throughout this section, expressions such as $s - 1$ and $k - 1$ denote truncated natural-number subtraction $\max(a - b, 0)$, matching Lean~4's \code{Nat.sub}.
+
+\subsection{Purely Algebraic Descartes' Rule of Signs over $\Q$}
+
+A key obstruction in constructing small-bit-length hitting sets for products and sums of high-degree sparse polynomials is avoiding the positive roots of many univariate factors simultaneously without paying a polynomial factor in the degree $d$ (which can be $nd(p-1)$ after modular substitution). Over any ordered field such as $\Q$, Descartes' Rule of Signs bounds the number of positive roots of a sparse univariate polynomial by its \emph{sparsity} minus one, completely independent of its degree.
+
+In \code{HittingSet/Univariate.lean}, we formalize a 100\% algebraic, calculus-free proof of Descartes' Rule of Signs over $\Q$ (requiring no real numbers, continuity, or Rolle's theorem):
+\begin{enumerate}[leftmargin=1.5em, itemsep=1pt]
+  \item Define \code{signVariations} on nonzero coefficient sequences and \code{UniPoly.signVariations} on sparse \code{UniPoly}, showing $\code{signVariations}(p) + 1 \le p.\sparsity$ for $p \neq 0$ (\code{uniPoly\_signVariations\_add\_one\_le\_sparsity}).
+  \item Prove the elementary algebraic sign-variation step lemma (Laguerre/Gauss/Wang): for every $q \neq 0$ and $r > 0$ in $\Q$,
+  \[
+    q.\code{signVariations} + 1 \;\le\; \bigl((X - \code{const}\;r) \cdot q\bigr).\code{signVariations}
+    \qquad (\code{signVariations\_mul\_X\_sub\_pos}).
+  \]
+  \item Factor out distinct positive roots inductively via polynomial division in $\Q[t]$ to obtain:
+\end{enumerate}
+
+\begin{theorem}[Algebraic Descartes' Rule of Signs and Simultaneous Positive Non-Root Lemma]
+\label{thm:descartes}
+For any nonzero $p : \code{UniPoly}$ and any duplicate-free list $rs$ of positive rationals with $p.\eval(r) = 0$ for all $r \in rs$:
+\[
+  |rs| \;\le\; p.\code{signVariations} \;<\; p.\sparsity
+  \qquad (\code{card\_pos\_roots\_le\_signVariations},\; \code{card\_pos\_roots\_lt\_sparsity}).
+\]
+Consequently, writing $\code{posNatPoints}(M) = [1, 2, \dots, M] \subset \Q$:
+\begin{itemize}[leftmargin=1.5em, itemsep=1pt]
+  \item Every nonzero $m$-sparse $p : \code{UniPoly}$ is nonzero at some $t \in \code{posNatPoints}(m)$ (\code{exists\_pos\_witness});
+  \item Every list $ps$ of nonzero $s$-sparse univariate polynomials admits a single simultaneous non-root $u \in \code{posNatPoints}(|ps|(s-1)+1)$ (\code{exists\_simultaneous\_pos\_nonroot}).
+\end{itemize}
+\end{theorem}
+
+\subsection{Simultaneous Product Hitting Sets (T17 / P5.1)}
+
+As a warm-up for $k = 1$ (without even requiring disjoint blocks), \code{OpenProblems/ProductStructure.lean} proves the integral-domain characterization $\prod_{j} f_j = 0 \iff \exists j,\, f_j = 0$ (\code{mvPolyProd\_eq\_zero\_iff}) and constructs a black-box hitting set for arbitrary products of at most $m$ factors in $n$ variables, each $(d,s)$-bounded-sparse:
+\[
+  \code{prodHittingSet}(n,m,d,s) \;=\; \bigl[\,\code{substPoint}(n,d,p,u) \;\big|\; p \in \code{firstPrimes}(\code{familyPrimeCount}(m,n,d,s)),\; u \in \code{posNatPoints}(m(s-1)+1)\,\bigr].
+\]
+
+\begin{theorem}[T17: Simultaneous Black-Box Product Hitting Set]
+\label{thm:t17}
+For any list $fs$ of at most $m$ polynomials in $\code{MvPoly}\;n$ that are each $(d,s)$-bounded-sparse,
+\[
+  \code{mvPolyProd}\;fs = 0 \;\iff\; \forall x \in \code{prodHittingSet}(n,m,d,s),\; (\code{mvPolyProd}\;fs).\eval(x) = 0,
+\]
+with exact polynomial cardinality $\code{familyPrimeCount}(m,n,d,s)\cdot(m(s-1)+1)$ (\code{prodHittingSet\_complete}, \code{prodHittingSet\_length}).
+\end{theorem}
+
+\noindent\textbf{Proof idea.} If $\prod f_j \neq 0$, every $f_j \neq 0$. By Theorem~\ref{thm:t06}(2), a single prime $p$ simultaneously separates the monomial supports of all $f_j$, preserving non-zeroness and $s$-sparsity of every $g_j = \code{substPoly}(d,p,f_j)$. By Theorem~\ref{thm:descartes}, a single $u \in \{1,\dots,m(s-1)+1\}$ simultaneously avoids all positive roots of all $g_j$, so $\prod g_j(u) \neq 0$.
+
+\subsection{Additive Cancellation and Inductive Hamming-Ball Elimination (T18 / P5.2)}
+
+When $k \ge 2$, individual product terms can be nonzero yet cancel identically in $\sum_{i=0}^{k-1} \prod_{j=0}^{m-1} G_{i,j}(t_j)$ over $m$ disjoint univariate variables $t_0,\dots,t_{m-1}$. Even testing along the diagonal $t_0 = \dots = t_{m-1}$ fails: e.g., $t_0(t_1+1) - (t_0+1)t_1 = t_0 - t_1 \neq 0$ vanishes identically on $t_0 = t_1$.
+
+In \code{OpenProblems/Cancellation.lean} (1,373~LOC), we first establish an exact structural characterization for $k = 2$:
+
+\begin{theorem}[T18 ($k=2$ Structural Cancellation Proportionality)]
+\label{thm:t18-k2}
+If $a, b : \mathrm{Fin}\;m \to \code{UniPoly}$ satisfy $a_j \neq 0$, $b_j \neq 0$ for all $j$, and $\prod_{j=0}^{m-1} a_j(t_j) = \prod_{j=0}^{m-1} b_j(t_j)$ in $\Q[t_0,\dots,t_{m-1}]$, then there exist nonzero scalars $\lambda_0,\dots,\lambda_{m-1} \in \Q^\times$ such that $a_j = \lambda_j \cdot b_j$ for all $j$ and $\prod_{j=0}^{m-1} \lambda_j = 1$ (\code{two\_product\_cancellation\_proportional}).
+\end{theorem}
+
+For general $k \ge 1$, we define the computable \emph{Hamming ball} $\code{hammingBall}(m, r, u, V) \subseteq \Q^m$ consisting of all points $t \in (\{u\} \cup V)^m$ that differ from the constant base point $(u,\dots,u)$ in at most $r$ coordinates, proved to satisfy $|\code{hammingBall}(m,r,u,V)| \le (m|V| + 1)^r$ (\code{hammingBall\_length\_le}).
+
+\begin{theorem}[T18: Inductive Hamming-Ball Row Elimination]
+\label{thm:t18}
+Let $F(t_0,\dots,t_{m-1}) = \sum_{i=0}^{k-1} \prod_{j=0}^{m-1} G_{i,j}(t_j)$ (\code{sumProdMvPoly G}) where each $G_{i,j} : \code{UniPoly}$ has sparsity at most $s$.
+\begin{enumerate}[leftmargin=1.5em, itemsep=1pt]
+  \item If $u \in \Q$ satisfies $G_{i,j}(u) \neq 0$ for every nonzero $G_{i,j}$, and $F$ vanishes on $\code{hammingBall}(m, k-1, u, \code{posNatPoints}(ks))$, then $F = 0$ (\code{sumProdMvPoly\_eq\_zero\_of\_hammingBall}).
+  \item Quantifying over $u \in \code{posNatPoints}(km(s-1)+1)$ eliminates the unknown $u$: if $F$ vanishes on $\code{hammingBall}(m, k-1, u, \code{posNatPoints}(ks))$ for all $u \in \{1,\dots,km(s-1)+1\}$, then $F = 0$ (\code{sumProdMvPoly\_eq\_zero\_of\_hammingBall\_all\_u}).
+\end{enumerate}
+\end{theorem}
+
+\noindent\textbf{Proof sketch of Theorem~\ref{thm:t18}.} We prove a weighted version $\sum_{i=0}^{k-1} w_i \prod_{j=0}^{m-1} G_{i,j}(t_j)$ (\code{sumProdMvPolyWeighted\_eq\_zero\_of\_hammingBall}) by lexicographic induction on $(k, m)$:
+\begin{itemize}[leftmargin=1.5em, itemsep=1pt]
+  \item If $k=0$ (empty sum) or $m=0$ (constant sum tested at the unique empty point), the claim is immediate; if $G_{0,0} = 0$, drop row $0$ and apply the outer IH on $k-1$.
+  \item Otherwise, for row $0$ and coordinate $0$, we know $G_{0,0}(u) \neq 0$. Setting $t_0 = u$ reduces $m$ to $m-1$ while staying inside the radius-$(k-1)$ ball, so by the inner induction on $m$, the slice $F(u, t') \equiv 0$.
+  \item For any $v \in V = \code{posNatPoints}(ks)$, consider the row-eliminated $(k-1)$-term polynomial in $m-1$ variables
+  \[
+    H_v(t') \;=\; G_{0,0}(u)\,F(v, t') \;-\; G_{0,0}(v)\,F(u, t')
+    \;=\; \sum_{i=1}^{k-1} w_i\bigl(G_{0,0}(u)G_{i,0}(v) - G_{0,0}(v)G_{i,0}(u)\bigr) \prod_{j=1}^{m-1} G_{i,j}(t_j).
+  \]
+  For any $t'$ in the radius-$(k-2)$ Hamming ball in $\Q^{m-1}$, prepending $v$ stays within radius $(k-2)+1 = k-1$ in $\Q^m$, so $F(v, t') = 0$ and $F(u, t') = 0$, hence $H_v(t') = 0$. By the outer induction hypothesis on $k-1$, $H_v \equiv 0$ identically.
+  \item Extracting the coefficient of any tail monomial $\alpha \in \N^{m-1}$ in $H_v \equiv 0$ (using $F(u, t') \equiv 0$) yields $G_{0,0}(u)\cdot c_\alpha(v) = 0$ for all $v \in V$, where $c_\alpha(t_0) = \sum_{i=0}^{k-1} w_i \bigl(\prod_{j=1}^{m-1} [t_j^{\alpha_j}]G_{i,j}\bigr) G_{i,0}(t_0)$ is a univariate polynomial in $t_0$ of sparsity at most $ks$. Since $G_{0,0}(u) \neq 0$, $c_\alpha$ vanishes at all $ks$ positive integers $V = \{1,\dots,ks\}$, so $c_\alpha \equiv 0$ by Descartes' Rule of Signs (Theorem~\ref{thm:descartes}). Thus every monomial coefficient of $F$ is zero.
+\end{itemize}
+
+\subsection{Simultaneous Block Substitution, Structured Hitting Set, Complexity, and T20 (T19a--T20)}
+
+To lift Theorem~\ref{thm:t18} from univariate factors to multivariate blocks $x^{(j)} \in \Q^b$, \code{OpenProblems/StructuredHittingSet.lean} applies a single modular Kronecker weight map $\code{blockSubstPoint}(m,b,d,p,t)_{j,r} = t_j^{(d+1)^r \bmod p}$ uniformly across every block $j \in \mathrm{Fin}\;m$, mapping each $b$-variate factor $f_{i,j}$ to $G_{i,j}(t_j) = \code{substPoly}(d,p,f_{i,j})$ (\code{blockSubstFactors}).
+
+\begin{theorem}[T19a: Collision-Free Block Substitution under Arbitrary Cancellation]
+\label{thm:t19a}
+Let $F : \code{BlockSumOfProducts}\;m\;b\;k$ have $(d,s)$-bounded-sparse factors and satisfy $\code{toMvPolyBlockSOP}\;F \neq 0$. There exists a single prime $p \in \code{firstPrimes}(\code{familyPrimeCount}(m,b,d,ks))$ such that $\code{sumProdMvPoly}(\code{blockSubstFactors}\;d\;p\;F) \neq 0$ (\code{blockSubst\_ne\_zero\_of\_collision\_free}, \code{exists\_prime\_blockSubst\_ne\_zero}).
+\end{theorem}
+
+\noindent\textbf{Key subtlety.} Separating each factor's support individually is insufficient because monomials from \emph{different} terms $i_1 \neq i_2$ in block $j$ could collide after substitution and create spurious cancellation. Instead, for each block $j$, we form the \emph{union} of supports $\bigcup_{i=0}^{k-1} \supp(f_{i,j})$ of size at most $ks$, and apply Theorem~\ref{thm:t06}(2) across the $m$ blocks. Then for any surviving monomial $M_0$ of $F$, its blockwise substituted exponent vector $E_0$ receives contributions from \emph{only} those monomials matching $M_0$ in every block, preserving its exact nonzero coefficient.
+
+Combining Theorems~\ref{thm:t18} and~\ref{thm:t19a}, we define the structured universal hitting set
+\[
+  H^{\mathrm{struct}}_{m,b,d,s,k} \;=\; \code{structuredHittingSet}\;m\;b\;d\;s\;k
+\]
+by iterating over $p \in \code{firstPrimes}(\code{familyPrimeCount}(m,b,d,ks))$, $u \in \code{posNatPoints}(km(s-1)+1)$, and $t \in \code{hammingBall}(m, k-1, u, \code{posNatPoints}(ks))$, and emitting $\code{blockSubstPoint}(m,b,d,p,t)$.
+
+\begin{theorem}[T19b--T19c: Structured Hitting-Set Completeness, Size, and Bit-Length]
+\label{thm:t19bc}
+For every $F : \code{BlockSumOfProducts}\;m\;b\;k$ with $(d,s)$-bounded-sparse factors:
+\begin{enumerate}[leftmargin=1.5em, itemsep=1pt]
+  \item \textbf{Completeness (\code{structuredHittingSet\_complete}):}
+  \[
+    (\forall x,\; \code{evalBlockSOP}\;F\;x = 0) \;\iff\; \forall x \in H^{\mathrm{struct}}_{m,b,d,s,k},\; \code{evalBlockSOP}\;F\;x = 0.
+  \]
+  \item \textbf{Cardinality (\code{structuredHittingSet\_length\_le}):}
+  \[
+    \bigl|H^{\mathrm{struct}}_{m,b,d,s,k}\bigr| \;\le\; \code{familyPrimeCount}(m,b,d,ks)\cdot \bigl(km(s-1)+1\bigr)\cdot (mks + 1)^{k-1}.
+  \]
+  For any constant $k = O(1)$, this is $\poly(m, b, s, \log(d+1))$, completely eliminating the $s^m$ expansion blowup.
+  \item \textbf{Coordinate magnitude and bit-length (\code{structuredHittingSet\_coord\_bound}, \code{structuredHittingSet\_bitWidth\_bound}):} Every coordinate of every point in $H^{\mathrm{struct}}_{m,b,d,s,k}$ is a positive integer $v$ with binary bit-length at most
+  \[
+    \bigl(\bitWidth(B_{\max}) + 1\bigr)\cdot(P_{\max} - 1) + 1 \;=\; \poly(m, b, k, s, \log(d+1)),
+  \]
+  where $B_{\max} = \max(km(s-1)+1,\, ks)$ and $P_{\max} = 8 K'(\bitWidth(K')+1)$ with $K' = \code{familyPrimeCount}(m,b,d,ks)$.
+\end{enumerate}
+\end{theorem}
+
+Finally, forming the difference $P - Q$ by negating the first block factor of each term in $Q$ (\code{BlockSumOfProducts.sub}) preserves $(d,s)$-bounded-sparsity of every factor and yields the extended differential testing equivalence theorem:
+
+\begin{theorem}[T20: Extended Equivalence for Variable-Partitioned Depth-4 and Factorized Programs]
+\label{thm:t20}
+Let $P : \code{BlockSumOfProducts}\;m\;b\;k_1$ and $Q : \code{BlockSumOfProducts}\;m\;b\;k_2$ have $(d,s)$-bounded-sparse factors.
+\begin{enumerate}[leftmargin=1.5em, itemsep=1pt]
+  \item \textbf{General $k_1, k_2$ (\code{block\_differential\_testing\_complete}, \code{main\_structured\_depth4\_complete}):}
+  \[
+    (\forall x,\; \code{evalBlockSOP}\;P\;x = \code{evalBlockSOP}\;Q\;x) \;\iff\;
+    \forall x \in H^{\mathrm{struct}}_{m,b,d,s,k_1+k_2},\; \code{evalBlockSOP}\;P\;x = \code{evalBlockSOP}\;Q\;x.
+  \]
+  \item \textbf{Factorized specialization $k_1 = k_2 = 1$ (\code{factorized\_differential\_testing\_complete}, \code{structuredHittingSet\_length\_le\_two}):} For $P(x) = \prod_{j=0}^{m-1} P_j(x^{(j)})$ and $Q(x) = \prod_{j=0}^{m-1} Q_j(x^{(j)})$ (such as E06), equivalence over $\Q^{mb}$ is equivalent to agreement on $H^{\mathrm{struct}}_{m,b,d,s,2}$ of size at most
+  \[
+    \code{familyPrimeCount}(m,b,d,2s)\cdot(2m(s-1)+1)\cdot(2ms+1) \;=\; O\bigl(m^3 b s^4 \log(d+1) + m^2 s^2 + 1\bigr).
+  \]
+\end{enumerate}
+\end{theorem}
+
+\subsection{Comparative Positioning Against the PIT and Formalization Literature}
+\label{sec:related}
+
+To situate Theorems~\ref{thm:t17}--\ref{thm:t20} honestly within algebraic complexity theory and interactive theorem proving, Table~\ref{tab:literature} compares our P5 result with closely related work.
+
+\begin{table}[t]
+\centering
+\caption{Positioning of P5 (Theorems~\ref{thm:t19bc}--\ref{thm:t20}) against related PIT results and formalizations. Here $n=mb$ is the total number of variables, $k$ is top fan-in, $m$ is product fan-in / number of blocks, $b$ is block size, $s$ is factor sparsity, and $d$ is individual degree.}
+\label{tab:literature}
+\scriptsize
+\setlength{\tabcolsep}{4pt}
+\begin{tabularx}{\textwidth}{@{}p{2.9cm} p{2.5cm} p{1.6cm} p{2.7cm} X@{}}
+\toprule
+\textbf{Work} & \textbf{Circuit / Model} & \textbf{Access / Field} & \textbf{Hitting-Set Size / Time} & \textbf{Key Contrast with Our P5} \\
+\midrule
+Raz--Shpilka~\cite{RazShpilka2005} & Non-comm.\ ABP / set-multilinear & White-box, arbitrary $\mathbb{F}$ & $\poly(n, w, d)$ & White-box linear algebra; polynomial in $d$; non-commutative / set-multilinear. \\
+Kayal--Saxena~\cite{KayalSaxena2007}, Karnin--Shpilka~\cite{KarninShpilka2011}, Saxena~\cite{Saxena2008} & $\Sigma\Pi\Sigma(k)$ depth-3; diagonal circuits & White- \& black-box & $d^{O(k)}$ / $\poly(n,d)$ (diag.) & Depth-3 (linear factors) or powers of linear forms; polynomial in $d$, not $\log(d+1)$. \\
+Agrawal--Saha--Saxena~\cite{AgrawalSahaSaxena2013} & Set-depth-4 ($\Sigma\Pi\Sigma\Pi$, \emph{unknown} partition) & Black-box, any/large $\mathbb{F}$ & Quasi-poly.\ $\exp((\Delta^2 \log S)^{\Delta-1}) = S^{O(\log^2 S)}$ ($\Delta=4$, formula size $S$) & \emph{Strictly more general} partition (unknown); polynomial in $d$; quasi-poly.\ vs.\ our poly.\ for $k=O(1)$. \\
+Forbes--Shpilka~\cite{ForbesShpilka2012,ForbesShpilka2013}, FSS~\cite{ForbesSaptharishiShpilka2014}, AGKS~\cite{AgrawalGurjarKorwarSaxena2015}, GKST~\cite{GurjarKorwarSaxenaThierauf2017}, Guo--Gurjar~\cite{GuoGurjar2020} & Known-/unknown-order ROABP, sum of ROABPs & Black-box, arbitrary/large $\mathbb{F}$ & Quasi-poly.\ $(ndw)^{O(\log n)}$ (known/unknown order); improved to $\poly(d)(nw)^{O(\log n / \max(1,\log\log n - \log\log w))}$~\cite{GuoGurjar2020} (poly.\ for small-width any-order ROABPs) & Width-$k$ ROABP generalizes $k$-sum of block products, \emph{but} ROABP bounds scale polynomially in $d$; our P5 achieves $\log(d+1)$ via Descartes over $\Q$, at the cost of $(mks)^{O(k)}$ in~$k$. \\
+Shpilka--Volkovich~\cite{ShpilkaVolkovich2015} & Read-once formulas & Black-box & $\poly(n)$ / $n^{O(k)}$ & Multilinear read-once ($d=1$); handles sums of $k$ read-once formulas. \\
+Dutta--Dwivedi--Saxena~\cite{DuttaDwivediSaxena2021} & $\Sigma\Pi\Sigma\Pi(k)$ with \emph{overlapping} vars & White- / black-box & Quasi-poly.\ / sub-exp.\ (under structural params) & \emph{Strictly harder} overlapping-variable setting; no disjoint block restriction. \\
+Koiran~\cite{Koiran2011} & Real $\tau$-Conjecture (univariate $\Sigma\Pi\Sigma\Pi$, high-deg.\ sparse) & Algebraic / real roots & Conditional (conjecture) & Uses real-root counting (Descartes-like) for univariate $\Sigma\Pi\Sigma\Pi$ circuits; ours is unconditional because blocks are known and disjoint. \\
+Kim--Tan~\cite{KimTan2023} & Schwartz--Zippel (Isabelle/HOL) & Probabilistic & Randomized PIT & Mechanizes probabilistic PIT~\cite{DeMilloLipton1978,Zippel1979,Schwartz1980}, not deterministic hitting sets. \\
+CSLib~\cite{BarrettEtAl2026CSLib} & Lean CS library (Mathlib ecosystem) & General CS & N/A (general CS library) & Relies on Mathlib; does not provide our end-to-end verified differential tester, certificates, or P5 depth-4 hitting set. \\
+\midrule
+\textbf{This work (P5)} & \textbf{Known disjoint-block $\Sigma\Pi\Sigma\Pi(k)$} & \textbf{Black-box (known blocks), $\Q$} & $\poly(m,b,s,\log(d+1))\cdot(mks)^{O(k)}$ & \textbf{Logarithmic in $d$ (both size and bit-length), zero-dependency Lean~4 mechanized; limited to known disjoint blocks, $k=O(1)$, ordered char.\ $0$.} \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+In short, P5 is \emph{not} a breakthrough on general depth-4 PIT (where variables overlap arbitrarily~\cite{AgrawalVinay2008,DuttaDwivediSaxena2021} or partitions are unknown~\cite{AgrawalSahaSaxena2013}), nor does it match the quasi-polynomial dependence $(ndk)^{O(\log n)}$ on top fan-in $k$ of black-box ROABP hitting sets~\cite{ForbesShpilka2013,AgrawalGurjarKorwarSaxena2015,GuoGurjar2020} (or the white-box polynomial dependence of Raz--Shpilka~\cite{RazShpilka2005}) when $d$ is small. Rather, its distinctive combination is: (i)~eliminating the polynomial dependence on degree $d$ down to $\log(d+1)$ in both hitting-set size and coordinate bit-length by pairing Klivans--Spielman prime compression with Descartes' Rule of Signs over $\Q$; (ii)~complete, zero-dependency Lean~4 mechanization from first principles; and (iii)~direct integration into a differential testing framework resolving the E06 exponential-sparsity bottleneck.
+
+% ============================================================================
+\section{Zero-Dependency Lean~4 Mechanization and Cross-Verification}
+\label{sec:mechanization}
+
+\subsection{Codebase Architecture, Metrics, and Axiom Audit}
+
+The entire formalization compiles under \code{leanprover/lean4:v4.36.0} with \code{"packages": []} in \code{lake-manifest.json}---zero Mathlib or third-party dependencies---and strict compiler options (\code{autoImplicit = false}, \code{relaxedAutoImplicit = false}). Table~\ref{tab:modules} gives the exact measured file count, line count, and theorem-to-roadmap mapping (in addition to the 258 definitions, structures, inductives, and abbreviations, the library defines 2 typeclasses and 22 instances).
+
+\begin{table}[p]
+\centering
+\caption{Exact measured Lean~4.36.0 codebase breakdown (28 files, 13,575~LOC, 884 theorems, 258 definitions/structures/inductives/abbrevs, plus 2 classes and 22 instances).}
+\label{tab:modules}
+\footnotesize
+\begin{tabularx}{\textwidth}{@{}l r l X@{}}
+\toprule
+\textbf{Module / Directory} & \textbf{LOC} & \textbf{Tasks} & \textbf{Key Formalized Definitions and Theorems} \\
+\midrule
+\code{Algebra/PolyCore.lean} & 2,622 & L3 & \code{Monomial}, \code{SparseAssoc}, \code{MvPoly}, \code{UniPoly}, integral domain (\code{MvPoly.mul\_eq\_zero}) \\
+\code{Semantics/Syntax.lean} & 79 & T01 & \code{Program}, \code{SLPInstr}, \code{SLP}, \code{RootedSLP}, \code{RootedSLP.toProgram} \\
+\code{Semantics/Evaluation.lean} & 93 & T01 & \code{eval}, \code{evalSLP}, \code{evalRootedSLP}, \code{evalRootedSLP\_eq\_eval\_toProgram} \\
+\code{Semantics/PolynomialSemantics.lean} & 118 & T01 & \code{toMvPoly}, \code{toMvPolyRootedSLP}, \code{eval\_eq\_polynomial\_eval} \\
+\code{Semantics/Equivalence.lean} & 292 & T02 & \code{mvPoly\_eq\_zero\_of\_eval\_eq\_zero\_all}, \code{equiv\_iff\_polynomial\_sub\_eq\_zero} \\
+\code{Algebra/Sparsity.lean} & 102 & T03 & \code{IsBoundedSparse}, \code{program\_diff\_isBoundedSparse}, \code{slp\_diff\_isBoundedSparse} \\
+\code{Algebra/Kronecker.lean} & 247 & T04 & \code{kroneckerEncode}, \code{bitWidth}, \code{kroneckerEncode\_injective}, \code{kroneckerEncode\_lt\_two\_pow} \\
+\code{Algebra/PrimeSeparation.lean} & 1,528 & T05--T06 & \code{isPrimeBool\_iff}, \code{card\_prime\_divisors\_le}, \code{firstPrimes\_le\_bound}, \code{exists\_separating\_prime}, \code{exists\_separating\_prime\_family} \\
+\code{Algebra/Substitution.lean} & 276 & T07 & \code{weight}, \code{substPoly}, \code{eval\_substPoly}, \code{exists\_prime\_substPoly\_ne\_zero} \\
+\code{Algebra/Vandermonde.lean} & 540 & T08 & \code{vandermonde\_eq\_zero\_of\_distinct}, \code{vandermondeProd\_ne\_zero} \\
+\code{HittingSet/Univariate.lean} & 1,074 & T09, P5 & \code{uni\_sparse\_pit\_complete}, \code{signVariations\_mul\_X\_sub\_pos}, \code{card\_pos\_roots\_lt\_sparsity}, \code{exists\_simultaneous\_pos\_nonroot} \\
+\code{HittingSet/Multivariate.lean} & 90 & P2.5 & \code{testPoint}, \code{hittingSet}, \code{mem\_hittingSet\_iff} \\
+\code{HittingSet/Completeness.lean} & 159 & T10, P0 & \code{hittingSet\_complete}, \code{differential\_testing\_complete}, \code{slp\_differential\_testing\_complete} \\
+\code{HittingSet/UpperBound.lean} & 230 & T11 & \code{hittingSet\_length\_eq}, \code{hittingSet\_length\_le\_poly}, \code{hittingSetDedup\_length\_le} \\
+\code{HittingSet/EncodingComplexity.lean} & 421 & T11B & \code{pMax\_le\_poly}, \code{coordBitLength\_le}, \code{totalEncodingBits\_le\_poly}, \code{CostModel}, \code{hittingSet\_totalVerifyCost\_le} \\
+\code{Algebra/LinearNullspace.lean} & 153 & T12 & \code{exists\_nonzero\_kernel\_vec}, \code{exists\_nonzero\_kernel\_vec\_list} \\
+\code{HittingSet/LowerBound.lean} & 470 & T12 & \code{allBoundedMonomials}, \code{programOfMvPoly}, \code{exists\_indistinguishable\_pair\_of\_lt}, \code{hitting\_set\_lower\_bound} \\
+\code{Verification/StaticAnalysis.lean} & 346 & T13 & \code{inferBounds}, \code{inferBoundsSLP}, \code{inferBounds\_sound}, \code{inferBoundsRootedSLP\_sound} \\
+\code{Verification/DifferentialTesting.lean} & 413 & T14--T15 & \code{generateHittingSet\_eq}, \code{verifyEquivalence}, \code{verifyEquivalenceSLP}, \code{verifyEquivalenceBudgeted} \\
+\code{Verification/Correctness.lean} & 217 & T15a--d & \code{verifyEquivalence\_total}, \code{verifyEquivalenceSLP\_total}, \code{verifyEquivalenceBudgeted\_equivalent\_sound} \\
+\code{Verification/Certificate.lean} & 335 & T16 & \code{EqCertificate}, \code{NeqCertificate}, \code{checkEq\_sound}, \code{checkNeq\_sound}, \code{produceEqCertificate\_valid} \\
+\code{OpenProblems/ProductStructure.lean} & 241 & T17 & \code{mvPolyProd\_eq\_zero\_iff}, \code{prodHittingSet\_complete}, \code{prodHittingSet\_length} \\
+\code{OpenProblems/Cancellation.lean} & 1,373 & T18 & \code{hammingBall}, \code{two\_product\_cancellation\_proportional}, \code{sumProdMvPoly\_eq\_zero\_of\_hammingBall\_all\_u} \\
+\code{OpenProblems/StructuredHittingSet.lean} & 1,213 & T19--T20 & \code{BlockSumOfProducts}, \code{blockSubst\_ne\_zero\_of\_collision\_free}, \code{structuredHittingSet\_complete}, \code{structuredHittingSet\_bitWidth\_bound}, \code{block\_differential\_testing\_complete}, \code{factorized\_differential\_testing\_complete} \\
+\code{MainTheorem.lean} \& root & 131 & P0--P5 & Top-level exports (\code{VerifiedDifferentialTesting.lean}: 37~LOC; \code{MainTheorem.lean}: 94~LOC) \\
+\midrule
+\textbf{Library Subtotal (26 files)} & \textbf{12,763} & \textbf{T01--T20} & \textbf{798 theorems, 210 definitions/structures/inductives/abbrevs} \\
+\code{tests/Tests/Examples.lean} & 472 & E01--E08 & Kernel-verified proofs of E01--E08 and 7 tampered-certificate rejections \\
+\code{tests/Tests/Regression.lean} & 340 & Reg. & $n=0$, $n=1$, $d=0$, repeated-squaring SLP, shared DAG, budget, lower bound \\
+\midrule
+\textbf{Total Lean Codebase (28 files)} & \textbf{13,575} & \textbf{All} & \textbf{884 theorems, 258 definitions/structures/inductives/abbrevs (plus 2 classes, 22 instances); 0 \code{sorry}, 0 custom \code{axiom}, 0 \code{native\_decide}} \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+\paragraph{Axiom audit.} Running \code{\#print axioms} on every top-level theorem in \code{MainTheorem.lean} (\code{main\_differential\_testing\_complete}, \code{main\_slp\_differential\_testing\_complete}, \code{main\_hittingSet\_bounds}, \code{main\_end\_to\_end\_verifier}, \code{main\_structured\_depth4\_complete}) as well as \code{totalEncodingBits\_le\_poly}, \code{hittingSet\_totalVerifyCost\_le}, and \code{structuredHittingSet\_bitWidth\_bound} confirms that every proof depends \emph{exclusively} on Lean~4's three standard foundational axioms:
+\[
+  [\code{propext},\; \code{Classical.choice},\; \code{Quot.sound}],
+\]
+with zero \code{sorry}, zero \code{admit}, zero custom \code{axiom}, and zero \code{native\_decide} (which would otherwise place the compiler outside the kernel).
+
+\subsection{Lean--Python Cross-Verification and Certificate Scope}
+
+To benchmark large instances at practical speeds while mirroring the exact mathematical constructions proved in Lean~4, we implement an exact-rational Python reference artifact (\code{experiments/}: 10 files, 4,469~LOC) using \code{fractions.Fraction} (arbitrary-precision exact rational arithmetic, never floating point), validated by 22 \code{pytest} unit and property tests (\code{experiments/tests/test\_vdt.py}, 813~LOC). Every algorithmic parameter---$L = n\lceil\log_2(d+1)\rceil$, $K = \binom{2s}{2}L+1$, modular weights $(d+1)^i \bmod p$, P5 family prime count $m\binom{ks}{2}b\lceil\log_2(d+1)\rceil+1$, positive integer anchors $\{1,\dots,km(s-1)+1\}$, and radius-$(k-1)$ Hamming balls over $\{1,\dots,ks\}$---matches the Lean specification identically.
+
+We note one deliberate architectural distinction between the two artifacts: for P4 (sparse programs), independent certificate checking (\code{checkEq}, \code{checkNeq}) is \emph{both} formally proved sound in Lean~4 (\code{Verification/Certificate.lean}) and mirrored in Python (\code{check\_eq\_certificate}, \code{check\_neq\_certificate}); for P5 (variable-partitioned depth-4 programs), the completeness and equivalence theorems (\code{block\_differential\_testing\_complete}, \code{factorized\_differential\_testing\_complete}) are formally proved in Lean~4, while the executable JSON-serializable structured certificate checker (\code{BlockEqCertificate}, \code{check\_block\_eq\_certificate}) is implemented and tested in the Python reference artifact (\code{experiments/vdt/certificate.py}). Mechanizing \code{check\_block\_eq\_certificate} directly in Lean~4 is straightforward future work.
+
+% ============================================================================
+\section{Empirical Evaluation}
+\label{sec:experiments}
+
+All empirical measurements are taken directly from \code{experiments/results/benchmark\_results.json}, produced by \code{experiments/run\_benchmarks.py} using exact rational arithmetic (\code{fractions.Fraction}), deterministic RNG seed \code{20261212}, and total end-to-end execution time $38.70\text{ s}$ ($38.7035\text{ s}$). Every produced certificate in all suites was independently checked and passed (\code{cert\_valid = true}).
+
+\subsection{Suite A: End-to-End Comparative Benchmarks (15 Cases)}
+
+Suite~A compares five methods across 15 benchmark pairs covering E01--E06, shared DAG cancellation, high-degree sparse SLPs ($n=4, d=16, s=2$), and structured P5 depth-4 benchmarks (including diagonal-vanishing inequivalent instances and multi-variable blocks $(x_0^8+x_1^8)(x_2^8+x_3^8)$):
+(1)~exact symbolic polynomial expansion (limit $100{,}000$ terms);
+(2)~Cartesian interpolation grid $\{0,\dots,d\}^n$ (query cap $20{,}000$);
+(3)~random differential testing ($200$ rational samples, strictly \emph{refutation-only});
+(4)~P0 sparse deterministic hitting set (deduplicated, budget $20{,}000$ queries, $5{,}000$ primes, $5.0\text{ s}$); and
+(5)~P5 structured deterministic hitting set (deduplicated, budget $50{,}000$ queries, $5{,}000$ primes, $5.0\text{ s}$) on the 7 block-structured cases.
+
+\begin{table}[t]
+\centering
+\caption{Suite~A end-to-end comparative results across 15 exact-rational benchmarks (from \code{benchmark\_results.json}). Abbreviations: Eq = \code{Equivalent}, Neq = \code{NotEquivalent}, Unk = \code{Unknown}, NoCE = \code{NoCounterexampleFound (Incomplete)}, q = queries evaluated, chk = independent certificate check time. For \code{Unknown} rows, ``$a / b$'' denotes evaluated queries / theoretical hitting-set size.}
+\label{tab:suite-a}
+\tiny
+\setlength{\tabcolsep}{2.5pt}
+\begin{tabularx}{\textwidth}{@{}l l r r l l l X X@{}}
+\toprule
+\textbf{Case} & \textbf{Exp.} & \textbf{Stat.\ $(d,s)$} & \textbf{True $(d,s)$} & \textbf{Expand} & \textbf{Grid} & \textbf{Rand.\ (200)} & \textbf{P0 Sparse (Q / Time / Cert / Chk)} & \textbf{P5 Structured (Q / Time / Cert / Chk)} \\
+\midrule
+\code{E01\_sq\_sum\_eq} & Eq & (2, 4) & (2, 3) & 0.20\,ms & Eq (9q, 0.47\,ms) & NoCE & Eq (22q, 30.12\,ms, 1,304\,B, 0.77\,ms) & N/A \\
+\code{E02\_sq\_sum\_neq} & Neq & (2, 4) & (2, 3) & 0.15\,ms & Neq (5q, 0.21\,ms) & Neq (1q) & Neq (1q, 0.54\,ms, 113\,B, 0.02\,ms) & N/A \\
+\code{E03\_zero\_cancel} & Eq & (1, 2) & (0, 0) & 0.03\,ms & Eq (2q, 0.06\,ms) & NoCE & Eq (4q, 1.18\,ms, 230\,B, 0.05\,ms) & N/A \\
+\code{E04\_const\_d0} & Eq & (0, 1) & (0, 1) & 0.02\,ms & Eq (1q, 0.04\,ms) & NoCE & Eq (2q, 0.19\,ms, 191\,B, 0.03\,ms) & N/A \\
+\code{E05\_x1\_minus\_x2} & Neq & (1, 2) & (1, 2) & 0.04\,ms & Neq (2q, 0.07\,ms) & Neq (1q) & Neq (2q, 0.16\,ms, 113\,B, 0.01\,ms) & N/A \\
+\code{SLP\_dag\_cancel\_eq} & Eq & (2, 7) & (0, 0) & 0.12\,ms & Eq (9q, 0.36\,ms) & NoCE & Eq (40q, 160.79\,ms, 3,082\,B, 2.84\,ms) & N/A \\
+\code{SLP\_hd\_n4\_d16\_eq} & Eq & (16, 2) & (16, 2) & 0.19\,ms & Unk (20k/83,521) & NoCE & Eq (364q, 53.60\,ms, 515,108\,B, 15.06\,ms) & N/A \\
+\code{SLP\_hd\_n4\_d16\_neq} & Neq & (16, 2) & (16, 2) & 0.22\,ms & Neq (3q, 0.19\,ms) & Neq (1q) & Neq (2q, 0.67\,ms, 149\,B, 0.02\,ms) & N/A \\
+\code{E06\_prod\_m4\_eq} & Eq & (4, 16) & (1, 16) & 0.56\,ms & Eq (625q, 34.95\,ms) & NoCE & Unk (962q / 190,496) & Eq (137q, 131.36\,ms, 6,250\,B, 6.08\,ms) \\
+\code{E06\_prod\_m6\_eq} & Eq & (6, 64) & (1, 64) & 2.10\,ms & Unk (20k/117,649) & NoCE & Unk (8,701q / 18,727,040) & Eq (301q, 431.32\,ms, 17,637\,B, 19.37\,ms) \\
+\code{E06\_prod\_m6\_neq} & Neq & (6, 64) & (1, 64) & 1.78\,ms & Neq (1q, 0.08\,ms) & Neq (1q) & Neq (1q, 1,553.52\,ms, 171\,B, 0.05\,ms) & Neq (1q, 0.44\,ms, 171\,B, 0.04\,ms) \\
+\code{P5\_k2\_diag\_vanish\_neq} & Neq & (2, 2) & (1, 2) & 0.10\,ms & Neq (2q, 0.11\,ms) & Neq (1q) & Neq (5q, 0.41\,ms, 113\,B, 0.01\,ms) & Neq (2q, 0.50\,ms, 113\,B, 0.02\,ms) \\
+\code{P5\_k3\_cancel\_eq} & Eq & (3, 16) & (1, 8) & 0.41\,ms & Eq (64q, 3.14\,ms) & NoCE & Eq (218q, 3,480.65\,ms, 38,156\,B, 56.16\,ms) & Eq (724q, 2,192.06\,ms, 27,427\,B, 52.70\,ms) \\
+\code{P5\_k3\_diag\_vanish\_neq} & Neq & (3, 6) & (1, 5) & 0.29\,ms & Neq (2q, 0.12\,ms) & Neq (1q) & Neq (24q, 4.61\,ms, 131\,B, 0.02\,ms) & Neq (7q, 1.53\,ms, 127\,B, 0.03\,ms) \\
+\code{P5\_mv\_d8\_eq} & Eq & (16, 4) & (8, 4) & 0.39\,ms & Unk (20k/83,521) & NoCE & Eq (3,928q, 1,948.66\,ms, 33.91\,MB, 1,248.64\,ms) & Eq (121q, 160.48\,ms, 8,159\,B, 6.78\,ms) \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+Table~\ref{tab:suite-a} reveals five clear empirical findings:
+\begin{enumerate}[leftmargin=1.5em, itemsep=1pt]
+  \item \textbf{Zero soundness violations:} Every \code{Equivalent} and \code{NotEquivalent} verdict across all methods matches ground truth, and random testing never claims \code{Equivalent} on any of the 9 equivalent cases.
+  \item \textbf{High-degree sparse advantage over grids:} On \code{SLP\_hd\_n4\_d16\_eq} ($x_0^{16}+x_3^{16}$), the full grid requires $17^4 = 83{,}521$ points and times out at its $20{,}000$-query budget (\code{Unknown}), whereas P0 Sparse proves equivalence in $364$ deduplicated queries ($53.60\text{ ms}$, certificate checked in $15.06\text{ ms}$).
+  \item \textbf{Structured P5 rescues E06 where both Grid and P0 fail:} On \code{E06\_prod\_m6\_eq} ($\prod_{j=1}^6 (x_j+1)$), static degree/sparsity bounds $(6, 64)$ cause Grid ($117{,}649$ points) and P0 Sparse ($18{,}727{,}040$ theoretical points, max coordinate $43{,}562$ bits) to exhaust their budgets (\code{Unknown}). P5 Structured proves equivalence in $301$ deduplicated queries ($431.32\text{ ms}$, max coordinate $4$ bits, $17{,}637\text{ B}$ certificate checked in $19.37\text{ ms}$).
+  \item \textbf{Massive certificate and coordinate-bit compression on multi-variable high-degree blocks:} On \code{P5\_mv\_d8\_eq} ($(x_0^8+x_1^8)(x_2^8+x_3^8)$), both P0 and P5 succeed, but P5 reduces queries by $32.5\times$ ($3{,}928 \to 121$), maximum coordinate bit-length by $818\times$ ($17{,}179 \to 21$ bits), total time by $12.1\times$ ($1{,}948.66 \to 160.48\text{ ms}$), certificate size by $4{,}157\times$ ($33{,}913{,}155\text{ B} \to 8{,}159\text{ B}$), and certificate checking time by $184\times$ ($1{,}248.64 \to 6.78\text{ ms}$).
+  \item \textbf{Honest comparison with symbolic expansion on tiny dense cases:} On tiny benchmarks like E01--E06 ($m \le 6$), direct symbolic expansion runs in $0.02\text{--}2.10\text{ ms}$ because the expanded polynomial has at most 64 terms. Black-box PIT is designed for regimes where symbolic expansion is impossible (black-box oracles, or large $m$ where $2^m$ terms exceed memory).
+\end{enumerate}
+
+\subsection{Suite B: High-Degree Sparse Scaling ($n = 4, s = 2$, up to $d = 65{,}536$)}
+
+Suite~B scales the repeated-squaring sparse SLP $x_0^d + x_3^d$ ($n=4, s=2$) from $d=2$ to $d=65{,}536$, running live P0 verification up to $d=32$ and exact analytical bounds through $d=65{,}536$ (Table~\ref{tab:suite-b}).
+
+\begin{table}[t]
+\centering
+\caption{Suite~B high-degree sparse scaling ($n=4, s=2$, $x_0^d + x_3^d$). Exact integers from \code{benchmark\_results.json} are rounded properly when expressed in scientific notation.}
+\label{tab:suite-b}
+\footnotesize
+\setlength{\tabcolsep}{4pt}
+\begin{tabular}{@{}r r r r r r l@{}}
+\toprule
+\textbf{Degree $d$} & \textbf{Grid $(d+1)^4$} & \textbf{P0 $K$} & \textbf{P0 Points ($2sK$)} & \textbf{P0 Max Bits} & \textbf{P5 ($2\times 2, k=2$)} & \textbf{Live P0 (Dedup Q / Time / Max Bits / Chk)} \\
+\midrule
+2 & 81 & 49 & 196 & 679 & 1,813 & 31q / 8.34\,ms / 82b / 0.57\,ms \\
+4 & 625 & 73 & 292 & 1,099 & 2,701 & 94q / 15.87\,ms / 376b / 1.71\,ms \\
+8 & 6,561 & 97 & 388 & 1,525 & 3,589 & 292q / 35.76\,ms / 1,087b / 7.18\,ms \\
+16 & 83,521 & 121 & 484 & 1,981 & 4,477 & 364q / 54.89\,ms / 1,783b / 14.95\,ms \\
+32 & 1,185,921 & 145 & 580 & 2,485 & 5,365 & 433q / 91.58\,ms / 2,119b / 37.97\,ms \\
+64 & 17,850,625 & 169 & 676 & 3,025 & 6,253 & (analytical) \\
+256 & $4.36\times 10^{9}$ & 217 & 868 & 3,979 & 8,029 & (analytical) \\
+1,024 & $1.10\times 10^{12}$ & 265 & 1,060 & 5,089 & 9,805 & (analytical) \\
+65,536 & $1.84\times 10^{19}$ & 409 & 1,636 & 8,407 & 15,133 & (analytical) \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+As $d$ increases by a factor of $32{,}768\times$ (from $2$ to $65{,}536$), the full grid explodes from $81$ to $18{,}447{,}869{,}999{,}386{,}460{,}161 \approx 1.84\times 10^{19}$ points, whereas the P0 hitting set grows logarithmically from $196$ to $1{,}636$ points ($8.3\times$) and its worst-case coordinate bit-length grows from $679$ to $8{,}407$ bits. At $d=32$, live P0 completes in $91.58\text{ ms}$ ($433$ deduplicated queries, $1{,}460{,}528\text{ B}$ certificate checked in $37.97\text{ ms}$), versus $1{,}185{,}921$ points required by a full grid.
+
+\subsection{Suite C: Factorized E06 Scaling ($\prod_{j=1}^m (x_j^d + 1)$, $k = 2$)}
+
+Suite~C evaluates the E06 benchmark family $\prod_{j=1}^m (x_j^d + 1)$ for $d=1$ ($m \in \{2,\dots,20\}$) and $d=4$ ($m \in \{2,\dots,16\}$), contrasting symbolic expansion ($2^m$ terms), the true-degree grid $(d+1)^m$, P0 Sparse (with static $s=2^m$), and P5 Structured ($k=2$, $b=1$). Table~\ref{tab:suite-c} reports exact measurements with properly rounded scientific notation for large integers.
+
+\begin{table}[t]
+\centering
+\caption{Suite~C factorized E06 scaling ($\prod_{j=1}^m (x_j^d + 1)$, $k=2$). Large integer counts from \code{benchmark\_results.json} are properly rounded (e.g., $171{,}714{,}807{,}808 \approx 1.72\times 10^{11}$; $461{,}168{,}381{,}940{,}415{,}332{,}352 \approx 4.61\times 10^{20}$). Live P5 Neq finds a counterexample in 1 query on every tested $m$ ($0.26\text{--}1.25\text{ ms}$).}
+\label{tab:suite-c}
+\scriptsize
+\setlength{\tabcolsep}{4pt}
+\begin{tabular}{@{}r r r r r r l@{}}
+\toprule
+$m$ & \textbf{Exp.\ ($2^m$)} & \textbf{Grid $(d+1)^m$} & \textbf{P0 Points} & \textbf{P5 Theory} & \textbf{P5 Bits} & \textbf{Live P5 Eq (Dedup Q / Time / Cert / Chk)} \\
+\midrule
+\multicolumn{7}{@{}l}{\emph{Panel A: Degree $d = 1$ factors $\prod_{j=1}^m (x_j + 1)$}} \\
+2 & 4 & 4 & 904 & 481 & 3 & 25q / 23.05\,ms / 970\,B / 0.76\,ms \\
+4 & 16 & 16 & 190,496 & 3,425 & 4 & 137q / 135.76\,ms / 6,250\,B / 6.05\,ms \\
+6 & 64 & 64 & 18,727,040 & 11,137 & 4 & 301q / 434.98\,ms / 17,637\,B / 19.26\,ms \\
+8 & 256 & 256 & $2.14\times 10^{9}$ & 25,921 & 5 & 529q / 1,067.40\,ms / 38,666\,B / 48.73\,ms \\
+10 & 1,024 & 1,024 & $1.72\times 10^{11}$ & 50,081 & 5 & 821q / 1,999.40\,ms / 72,935\,B / 92.67\,ms \\
+12 & 4,096 & 4,096 & $1.32\times 10^{13}$ & 85,921 & 5 & (analytical) \\
+16 & 65,536 & 65,536 & $9.01\times 10^{16}$ & 201,857 & 6 & (analytical) \\
+20 & 1,048,576 & 1,048,576 & $4.61\times 10^{20}$ & 392,161 & 6 & (analytical) \\
+\midrule
+\multicolumn{7}{@{}l}{\emph{Panel B: Degree $d = 4$ factors $\prod_{j=1}^m (x_j^4 + 1)$}} \\
+2 & 4 & 25 & 1,800 & 1,369 & 3 & 25q / 60.82\,ms / 1,104\,B / 1.42\,ms \\
+4 & 16 & 625 & 317,472 & 10,001 & 4 & 137q / 369.61\,ms / 7,212\,B / 10.91\,ms \\
+6 & 64 & 15,625 & 31,211,648 & 32,809 & 4 & 301q / 1,199.37\,ms / 21,045\,B / 37.69\,ms \\
+8 & 256 & 390,625 & $3.21\times 10^{9}$ & 76,705 & 5 & 529q / 2,708.90\,ms / 47,526\,B / 86.96\,ms \\
+10 & 1,024 & 9,765,625 & $2.58\times 10^{11}$ & 148,601 & 5 & (analytical) \\
+12 & 4,096 & 244,140,625 & $1.98\times 10^{13}$ & 255,409 & 5 & (analytical) \\
+16 & 65,536 & $1.53\times 10^{11}$ & $1.26\times 10^{17}$ & 601,409 & 6 & (analytical) \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+Table~\ref{tab:suite-c} demonstrates three dramatic scaling crossovers:
+\begin{enumerate}[leftmargin=1.5em, itemsep=1pt]
+  \item \textbf{P5 vs.\ P0 Sparse:} At $m=20, d=1$, P0 Sparse requires $461{,}168{,}381{,}940{,}415{,}332{,}352 \approx 4.61\times 10^{20}$ points, while P5 requires $392{,}161$ theoretical points---an improvement of over $10^{15}\times$---and crosses below full symbolic expansion ($2^{20} = 1{,}048{,}576$ terms) as well.
+  \item \textbf{P5 vs.\ True-Degree Grid:} At $m=16, d=4$, even a tight true-degree grid $(4+1)^{16} = 152{,}587{,}890{,}625 \approx 1.53\times 10^{11}$ is $2.5\times 10^5$ times larger than P5's $601{,}409$ theoretical points.
+  \item \textbf{Deduplication and certificate checking speed:} Because $b=1$ yields trivial within-block weight $w_0 = 1$, deduplicating across primes collapses live P5 queries dramatically: at $m=10, d=1$, $50{,}081$ theoretical points deduplicate to only $821$ distinct queries ($1.999\text{ s}$ total; $72{,}935\text{ B}$ certificate checked in $92.67\text{ ms}$, a $21.6\times$ speedup over end-to-end verification). At $m=8, d=4$, $76{,}705$ theoretical points deduplicate to $529$ queries ($2.709\text{ s}$ total; checked in $86.96\text{ ms}$, a $31.2\times$ speedup).
+\end{enumerate}
+
+\subsection{Suite D: Budget Sweep and Zero False-Equivalence Safety (T15d)}
+
+Suite~D runs the P0 budgeted verifier across all 15 Suite~A benchmarks while varying \code{max\_queries} from $1$ to $2{,}000$ (with \code{max\_primes = 2000}, \code{max\_time\_sec = 2.0}) and \code{max\_coord\_bits} from $4$ to $4{,}096$ (with \code{max\_queries = 20000}, \code{max\_primes = 2000}, \code{max\_time\_sec = 2.0}). Table~\ref{tab:suite-d} confirms monotonic reduction of the \code{Unknown} rate as budgets grow and \textbf{0 false \code{Equivalent} verdicts across all 14 sweep configurations (210 verifier invocations)}, empirically corroborating Theorem~\ref{thm:t15}(3).
+
+\begin{table}[t]
+\centering
+\caption{Suite~D budget sweeps across the 15 Suite~A benchmarks (exact counts from \code{benchmark\_results.json}). False \code{Equivalent} count is identically \textbf{0} in every row.}
+\label{tab:suite-d}
+\small
+\begin{tabular}{@{}r r r r r r @{\qquad\qquad} r r r r r r@{}}
+\toprule
+\textbf{Max Q} & \textbf{Eq} & \textbf{Neq} & \textbf{Unk} & \textbf{Unk \%} & \textbf{False Eq} &
+\textbf{Max Bits} & \textbf{Eq} & \textbf{Neq} & \textbf{Unk} & \textbf{Unk \%} & \textbf{False Eq} \\
+\midrule
+1 & 0 & 2 & 13 & 86.7\% & 0 & 4 & 2 & 5 & 8 & 53.3\% & 0 \\
+5 & 2 & 5 & 8 & 53.3\% & 0 & 16 & 2 & 6 & 7 & 46.7\% & 0 \\
+10 & 2 & 5 & 8 & 53.3\% & 0 & 64 & 4 & 6 & 5 & 33.3\% & 0 \\
+25 & 3 & 6 & 6 & 40.0\% & 0 & 256 & 4 & 6 & 5 & 33.3\% & 0 \\
+50 & 4 & 6 & 5 & 33.3\% & 0 & 1,024 & 4 & 6 & 5 & 33.3\% & 0 \\
+100 & 4 & 6 & 5 & 33.3\% & 0 & 4,096 & 5 & 6 & 4 & 26.7\% & 0 \\
+500 & 5 & 6 & 4 & 26.7\% & 0 & \multicolumn{6}{c}{\emph{(210 total invocations, 0 false \code{Equivalent})}} \\
+2,000 & 5 & 6 & 4 & 26.7\% & 0 & \multicolumn{6}{c}{} \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+% ============================================================================
+\section{Threats to Validity, Limitations, and Future Work}
+\label{sec:limitations}
+
+We summarize the principal threats to validity and structural limitations of the current framework:
+\begin{enumerate}[leftmargin=1.5em, itemsep=2pt]
+  \item \textbf{Program model restrictions:} Our semantics covers loop-free, branch-free arithmetic expressions and SLPs over exact $\Q$ without division, conditionals, side effects, floating-point rounding, or modular integer overflow. Extending to rational functions (division) or piecewise-polynomial programs (branches) requires separate domain-exclusion or path-splitting reductions; extending to floating-point arithmetic breaks polynomial algebra altogether.
+  \item \textbf{Static over-approximation and intermediate bit-growth:} Compositional static analysis (\code{inferBounds}, \code{inferBoundsSLP}) ignores algebraic cancellations (e.g., $(x+1)^m$ minus itself has static sparsity $2\cdot 2^m$ despite true sparsity $0$). Furthermore, as noted in Remark~\ref{rem:t11b-boundary}, exact rational evaluation of repeated-squaring DAGs can incur exponential intermediate bit-length; mitigating this in practice requires modular multi-prime arithmetic or Chinese Remaindering, which we leave for future mechanization.
+  \item \textbf{Scope of P5 depth-4 PIT:} Theorems~\ref{thm:t19bc}--\ref{thm:t20} require (a)~a \emph{known}, \emph{pairwise disjoint} variable partition into $m$ blocks, (b)~an ordered characteristic-$0$ field ($\Q$) for Descartes' Rule of Signs, and (c)~constant top fan-in $k = O(1)$ (cardinality scales as $(mks)^{O(k)}$). Handling unknown partitions~\cite{AgrawalSahaSaxena2013}, overlapping variables~\cite{DuttaDwivediSaxena2021}, quasi-polynomial dependence $(ndk)^{O(\log n)}$ on $k$ (via black-box ROABP hitting sets~\cite{ForbesShpilka2013,GuoGurjar2020}) or white-box polynomial dependence~\cite{RazShpilka2005}, or finite fields of small characteristic remains open within our formalization.
+  \item \textbf{Non-mechanized components:} Two engineering layers are not yet mechanized in Lean~4: (a)~a concrete RAM/Turing step-count theorem for hitting-set generation (T11B currently mechanizes bit-length and abstract \code{CostModel} bounds), and (b)~the P5 structured certificate checker \code{check\_block\_eq\_certificate} (currently implemented and tested in Python, whereas P4's \code{checkEq}/\code{checkNeq} are mechanized in Lean~4).
+  \item \textbf{Empirical benchmark threat to validity:} Wall-clock timings in Section~\ref{sec:experiments} reflect single-machine CPython execution of \code{fractions.Fraction} and are sensitive to interpreter overhead, whereas query counts, deduplicated point counts, coordinate bit-lengths, and serialized JSON certificate byte sizes are platform-independent structural metrics.
+\end{enumerate}
+
+\paragraph{Future Work.} Natural next steps include: (1)~mechanizing \code{check\_block\_eq\_certificate} and its soundness theorem in Lean~4 to bring P5 certificates into the same minimal TCB as P4; (2)~incorporating tighter sparsity/degree static analyses (e.g., per-variable degree vectors rather than a single global $d$, and lightweight algebraic simplification) proved sound against \code{toMvPoly}; (3)~formalizing modular evaluation modulo sufficiently many primes to curb intermediate bit-growth during exact SLP evaluation; and (4)~mechanizing black-box ROABP hitting sets~\cite{ForbesShpilka2013,GuoGurjar2020} to achieve quasi-polynomial dependence $(ndk)^{O(\log n)}$ on top fan-in $k$ (or white-box polynomial dependence via Raz--Shpilka~\cite{RazShpilka2005}) in the low-degree regime.
+
+% ============================================================================
+\section{Conclusion}
+\label{sec:conclusion}
+
+We have established a complete, machine-checked bridge from arithmetic program semantics to provably complete differential testing and independent proof-carrying certificates:
+\[
+  \text{Program Semantics} \;\Longrightarrow\; \text{PIT Reduction} \;\Longrightarrow\; \text{Deterministic Hitting Sets} \;\Longrightarrow\; \text{Verified Differential Testing} \;\Longrightarrow\; \text{Checkable Certificates}.
+\]
+Our zero-dependency Lean~4.36.0 formalization (28 files, 13,575~LOC, 884 theorems, standard axioms only) mechanizes both the full bounded-sparse pipeline (P0--P4 / T01--T16)---including exact bit-length bounds, Chebyshev prime bounds, universal Gaussian-elimination lower bounds, $O(k)$ DAG analysis, budgeted safety, and independent certificate checkers---and a structured depth-4 extension for variable-partitioned sum-of-products programs over $\Q$ (P5 / T17--T20) powered by a purely algebraic proof of Descartes' Rule of Signs and inductive Hamming-ball elimination. Cross-verified empirical benchmarks confirm orders-of-magnitude reductions in query count, coordinate bit-length, and certificate size over full grids and naive sparse expansion, with zero false equivalence verdicts across all budget regimes. The modular separation between semantics, hitting-set completeness, and certificate checking ensures that any future deterministic PIT advance for broader circuit classes can be plugged directly into the verification pipeline.
+
+\bibliographystyle{plain}
+\bibliography{references}
+
+\end{document}
