@@ -1,0 +1,16 @@
+name = "VerifiedDifferentialTesting"
+version = "0.1.0"
+defaultTargets = ["VerifiedDifferentialTesting"]
+
+[leanOptions]
+pp.unicode.fun = true
+autoImplicit = false
+relaxedAutoImplicit = false
+
+[[lean_lib]]
+name = "VerifiedDifferentialTesting"
+
+[[lean_lib]]
+name = "Tests"
+srcDir = "tests"
+globs = ["Tests.+"]
